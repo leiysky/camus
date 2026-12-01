@@ -64,11 +64,11 @@
 //!
 //! | Task | API |
 //! | --- | --- |
-//! | Open or recover a root | [`Log::open`], [`Config`], [`Capacity`] |
+//! | Open or recover a root | [`Log::open`], [`Config`], [`Config::spool`], [`Capacity`] |
 //! | Create a logical handle | [`Log::stream`], [`StreamId`] |
 //! | Append one durability epoch | [`Stream::append`], [`Stream::append_batch`] |
-//! | Wait for and read pending work | [`Stream::read`], [`ReadLimits`] |
-//! | Durably remove exact records | [`Stream::release`], [`RecordId`] |
+//! | Read or pipeline pending work | [`Stream::read`], [`Stream::read_after`], [`Stream::try_read`], [`Stream::try_read_after`], [`ReadLimits`] |
+//! | Durably remove or evict records | [`Stream::release`], [`Stream::evict_oldest`], [`RecordId`], [`EvictReport`] |
 //! | Observe current state | [`Log::stats`], [`Log::health`], [`Log::watch_health`] |
 //! | Await one maintenance pass | [`Log::reclaim`] |
 //! | Drain and close the root | [`Log::shutdown`] |
@@ -80,14 +80,18 @@
 //! - Streams are logical namespaces, not physical shards, consumers,
 //!   subscriptions, claims, or I/O lanes. Multiple handles observe the same
 //!   pending state, and one durable release removes a record for every handle.
-//! - [`Stream::read`] is the readiness API. It waits asynchronously when the
-//!   stream is empty and returns a non-empty owned [`PendingSnapshot`] bounded
-//!   by [`ReadLimits`]. Reading observes records; it does not claim them.
+//! - [`Stream::read`] and [`Stream::read_after`] are the readiness APIs;
+//!   [`Stream::try_read`] and [`Stream::try_read_after`] are their non-waiting
+//!   counterparts. Reading observes records via concurrent `pread` without
+//!   claiming them or blocking append/release durability groups.
 //! - [`Stream::release`] durably removes an exact set of [`RecordId`] values.
 //!   Duplicate and already released IDs are successful no-ops.
+//!   [`Stream::evict_oldest`] durably drops the oldest pending records without
+//!   reading payloads from disk.
 //! - Capacity is root-wide. [`FullPolicy::Block`] applies async backpressure;
-//!   [`FullPolicy::RejectNew`] leaves retry or spill policy to the caller.
-//!   Neither policy evicts pending data.
+//!   [`FullPolicy::RejectNew`] leaves retry or spill policy to the caller;
+//!   [`FullPolicy::DropOldest`] evicts the oldest physical segment(s) without
+//!   reading payloads so bounded ring spools retain the newest window.
 //! - Reclamation is automatic. [`Log::reclaim`] is available when an
 //!   application needs to await one maintenance pass.
 //!
@@ -149,9 +153,9 @@ pub use config::{
 };
 pub use error::{DurabilityOutcome, Error, ErrorKind, Result};
 pub use model::{
-    CommitStats, DurationStats, FailureInfo, MaintenanceStats, OperationCounters, OperationKind,
-    OperationStats, PendingRecord, PendingSnapshot, PressureStats, ReadLimits, ReclaimReport,
-    Record, RecordId, RecoveryStats, RootHealth, RootState, RootStats, StorageJobStats,
-    StorageStats, StreamId, StreamStats, WaitStats,
+    CommitStats, DurationStats, EvictReport, FailureInfo, MaintenanceStats, OperationCounters,
+    OperationKind, OperationStats, PendingRecord, PendingSnapshot, PressureStats, ReadLimits,
+    ReclaimReport, Record, RecordId, RecoveryStats, RootHealth, RootState, RootStats,
+    StorageJobStats, StorageStats, StreamId, StreamStats, WaitStats,
 };
 pub use runtime::{Runtime, RuntimeError, RuntimeFuture};

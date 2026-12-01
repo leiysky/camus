@@ -43,6 +43,8 @@ pub enum FullPolicy {
     Block,
     /// Return a typed rejection before operation admission.
     RejectNew,
+    /// Evict the oldest physical segment(s) without reading payloads to admit new data.
+    DropOldest,
 }
 
 /// Configuration used to open one storage root.
@@ -74,6 +76,53 @@ impl Config {
             max_release_records: DEFAULT_MAX_RELEASE_RECORDS,
             max_commit_units: DEFAULT_MAX_COMMIT_UNITS,
             max_commit_bytes: DEFAULT_MAX_COMMIT_BYTES,
+            command_queue_capacity: DEFAULT_COMMAND_QUEUE_CAPACITY,
+            detailed_observability: false,
+            runtime: None,
+        }
+    }
+
+    /// Creates a bounded spool configuration with segment, epoch, release, and
+    /// commit bounds scaled proportionally to `total_bytes`.
+    ///
+    /// Unlike [`Config::new`], which uses fixed 256 MiB segments by default,
+    /// `Config::spool` targets fine-grained physical segments (~1/32 of
+    /// `total_bytes`, clamped between 4 KiB and [`DEFAULT_SEGMENT_BYTES`]) and
+    /// trims worst-case release manifest headroom so smaller bounded spools and
+    /// [`FullPolicy::DropOldest`] rings roll over smoothly out of the box.
+    #[must_use]
+    pub fn spool(root: impl Into<PathBuf>, total_bytes: u64, when_full: FullPolicy) -> Self {
+        let minimum_epoch = EPOCH_HEADER_LEN + RECORD_DESCRIPTOR_LEN + EPOCH_COMMIT_LEN;
+        let minimum_segment = SEGMENT_HEADER_LEN + minimum_epoch + SEGMENT_FOOTER_LEN;
+        let segment_bytes = (total_bytes / 32)
+            .max(4 * 1024)
+            .max(minimum_segment)
+            .min(DEFAULT_SEGMENT_BYTES);
+        let usable_segment = segment_bytes.saturating_sub(SEGMENT_HEADER_LEN + SEGMENT_FOOTER_LEN);
+        let max_epoch_bytes = (usable_segment / 2)
+            .max(minimum_epoch)
+            .min(usable_segment)
+            .min(DEFAULT_MAX_EPOCH_BYTES);
+        let release_budget = (total_bytes / 64).saturating_sub(MANIFEST_FRAME_HEADER_LEN + 24);
+        let max_release_records = usize::try_from(release_budget / 16)
+            .unwrap_or(4_096)
+            .clamp(16, 4_096);
+        let maximal_release_frame = MANIFEST_FRAME_HEADER_LEN
+            + 24
+            + u64::try_from(max_release_records).unwrap_or(4_096) * 16;
+        let max_commit_bytes = max_epoch_bytes.max(maximal_release_frame);
+        Self {
+            root: root.into(),
+            capacity: Capacity::Bounded {
+                total_bytes,
+                when_full,
+            },
+            segment_bytes,
+            max_segment_age: None,
+            max_epoch_bytes,
+            max_release_records,
+            max_commit_units: DEFAULT_MAX_COMMIT_UNITS,
+            max_commit_bytes,
             command_queue_capacity: DEFAULT_COMMAND_QUEUE_CAPACITY,
             detailed_observability: false,
             runtime: None,
@@ -288,5 +337,40 @@ mod tests {
             config.validate(),
             Err(Error::InvalidConfig { .. })
         ));
+    }
+
+    #[test]
+    fn spool_configuration_scales_across_small_medium_and_large_budgets() {
+        for total_bytes in [
+            8 * 1024,
+            16 * 1024,
+            64 * 1024 * 1024,
+            512 * 1024 * 1024,
+            16 * 1024 * 1024 * 1024,
+        ] {
+            let config = Config::spool("root", total_bytes, FullPolicy::DropOldest);
+            config.validate().unwrap();
+            assert_eq!(
+                config.capacity,
+                Capacity::Bounded {
+                    total_bytes,
+                    when_full: FullPolicy::DropOldest,
+                }
+            );
+        }
+
+        let small = Config::spool("root", 16 * 1024, FullPolicy::RejectNew);
+        assert_eq!(small.segment_bytes, 4 * 1024);
+        assert_eq!(small.max_release_records, 16);
+
+        let medium = Config::spool("root", 512 * 1024 * 1024, FullPolicy::DropOldest);
+        assert_eq!(medium.segment_bytes, 16 * 1024 * 1024);
+        assert!(medium.max_epoch_bytes <= DEFAULT_MAX_EPOCH_BYTES);
+        assert_eq!(medium.max_release_records, 4_096);
+
+        let large = Config::spool("root", 16 * 1024 * 1024 * 1024, FullPolicy::Block);
+        assert_eq!(large.segment_bytes, DEFAULT_SEGMENT_BYTES);
+        assert_eq!(large.max_epoch_bytes, DEFAULT_MAX_EPOCH_BYTES);
+        assert_eq!(large.max_release_records, 4_096);
     }
 }

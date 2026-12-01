@@ -321,6 +321,8 @@ pub struct StorageJobStats {
     pub read: DurationStats,
     /// Durable release commit jobs.
     pub release: DurationStats,
+    /// Explicit oldest-record eviction jobs.
+    pub evict: DurationStats,
     /// Automatic and explicitly requested physical reclamation jobs.
     pub reclaim: DurationStats,
     /// Timer-driven segment rollover jobs.
@@ -385,10 +387,12 @@ pub struct OperationCounters {
 pub struct OperationStats {
     /// Append and append-batch calls.
     pub append: OperationCounters,
-    /// Waiting bounded-read calls.
+    /// Waiting and non-waiting bounded-read calls.
     pub read: OperationCounters,
     /// Exact durable-release calls.
     pub release: OperationCounters,
+    /// Explicit oldest-record eviction calls.
+    pub evict: OperationCounters,
     /// Explicit reclamation calls.
     pub reclaim: OperationCounters,
 }
@@ -437,10 +441,18 @@ pub struct MaintenanceStats {
     pub age_rollovers: u64,
     /// Fully released active segments sealed to make reclamation possible.
     pub reclaim_rollovers: u64,
+    /// Sole active segments sealed to make `DropOldest` eviction possible.
+    pub eviction_rollovers: u64,
     /// Physical segments successfully deleted and directory-synced.
     pub reclaimed_segments: u64,
     /// Exact segment bytes successfully deleted and directory-synced.
     pub reclaimed_bytes: u64,
+    /// Physical segments removed by bounded `DropOldest` eviction.
+    pub evicted_segments: u64,
+    /// Pending records dropped by `DropOldest` or `Stream::evict_oldest`.
+    pub evicted_records: u64,
+    /// Pending payload bytes dropped by `DropOldest` or `Stream::evict_oldest`.
+    pub evicted_payload_bytes: u64,
     /// Successful complete manifest checkpoint rewrites.
     pub manifest_compactions: u64,
 }
@@ -539,6 +551,8 @@ pub enum OperationKind {
     Read,
     /// Durable release work.
     Release,
+    /// Explicit oldest-record eviction work.
+    Evict,
     /// Automatic or explicit reclamation work.
     Reclaim,
     /// Reactor-driven age rollover work outside a foreground append.
@@ -557,6 +571,7 @@ impl OperationKind {
             Self::Append => "append",
             Self::Read => "read",
             Self::Release => "release",
+            Self::Evict => "evict",
             Self::Reclaim => "reclaim",
             Self::SegmentRollover => "segment_rollover",
             Self::StatePublication => "state_publication",
@@ -610,6 +625,30 @@ pub struct StreamStats {
     pub pending_records: u64,
     /// Sum of payload bytes currently pending in the stream.
     pub pending_payload_bytes: u64,
+    /// Pending records dropped from this stream during this open session by `DropOldest` or `evict_oldest`.
+    pub evicted_records: u64,
+    /// Pending payload bytes dropped from this stream during this open session by `DropOldest` or `evict_oldest`.
+    pub evicted_payload_bytes: u64,
+}
+
+/// Work completed by one explicit stream eviction request.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct EvictReport {
+    /// Number of pending records durably evicted.
+    pub records: u64,
+    /// Sum of payload bytes of the evicted records.
+    pub payload_bytes: u64,
+    /// Sum of encoded record frame bytes (descriptor + metadata + payload) of the evicted records.
+    pub encoded_bytes: u64,
+}
+
+impl EvictReport {
+    /// Returns whether the request evicted no pending records.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.records == 0
+    }
 }
 
 /// Work completed by one explicit reclamation request.

@@ -63,6 +63,65 @@ fn durable_boundaries_recover_after_deterministic_process_crashes() {
         },
         case("reclaim", "reclaim.after_delete", 0, Some(0), 0),
         case("reclaim", "reclaim.after_directory_sync", 0, Some(0), 0),
+        case("evict", "evict.after_manifest_sync", 0, Some(0), 1),
+        CrashCase {
+            expected_completed_deletions: 1,
+            ..case(
+                "evict_sealed_segment",
+                "evict_segment.after_manifest_sync",
+                1,
+                Some(1),
+                1,
+            )
+        },
+        case(
+            "evict_sealed_segment",
+            "evict_segment.after_delete",
+            1,
+            Some(1),
+            1,
+        ),
+        case(
+            "evict_sealed_segment",
+            "evict_segment.after_directory_sync",
+            1,
+            Some(1),
+            1,
+        ),
+        CrashCase {
+            expected_completed_seals: 1,
+            ..case(
+                "evict_active_segment",
+                "segment.seal.after_data_sync",
+                1,
+                Some(0),
+                1,
+            )
+        },
+        CrashCase {
+            expected_completed_deletions: 1,
+            ..case(
+                "evict_active_segment",
+                "evict_segment.after_manifest_sync",
+                0,
+                Some(0),
+                0,
+            )
+        },
+        case(
+            "evict_active_segment",
+            "evict_segment.after_delete",
+            0,
+            Some(0),
+            0,
+        ),
+        case(
+            "evict_active_segment",
+            "evict_segment.after_directory_sync",
+            0,
+            Some(0),
+            0,
+        ),
         atomic_case("atomic_replace.after_data_sync", files::CHECKPOINT_FILE),
         atomic_case("atomic_replace.after_rename", files::CHECKPOINT_FILE),
         atomic_case(
@@ -105,6 +164,59 @@ fn io_failures_return_unknown_and_recover_the_observed_durable_state() {
             ..fault_case("reclaim", "reclaim.delete", 0, Some(0), 0, 0)
         },
         fault_case("reclaim", "reclaim.directory_sync", 0, Some(0), 0, 0),
+        FaultCase {
+            kind: "enospc",
+            ..fault_case("evict", "manifest.append.sync_data", 0, Some(0), 1, 0)
+        },
+        FaultCase {
+            expected_completed_deletions: 1,
+            ..fault_case(
+                "evict_sealed_segment",
+                "evict_segment.delete",
+                1,
+                Some(1),
+                1,
+                0,
+            )
+        },
+        fault_case(
+            "evict_sealed_segment",
+            "evict_segment.directory_sync",
+            1,
+            Some(1),
+            1,
+            0,
+        ),
+        FaultCase {
+            expected_completed_seals: 1,
+            ..fault_case(
+                "evict_active_segment",
+                "segment.seal.sync_data",
+                1,
+                Some(0),
+                1,
+                0,
+            )
+        },
+        FaultCase {
+            expected_completed_deletions: 1,
+            ..fault_case(
+                "evict_active_segment",
+                "evict_segment.delete",
+                0,
+                Some(0),
+                0,
+                0,
+            )
+        },
+        fault_case(
+            "evict_active_segment",
+            "evict_segment.directory_sync",
+            0,
+            Some(0),
+            0,
+            0,
+        ),
         atomic_fault("atomic_replace.sync_data", files::CHECKPOINT_FILE, 1),
         atomic_fault("atomic_replace.rename", files::CHECKPOINT_FILE, 1),
         atomic_fault("atomic_replace.directory_sync", files::CHECKPOINT_FILE, 0),
@@ -123,6 +235,22 @@ fn io_failures_return_unknown_and_recover_the_observed_durable_state() {
         FaultCase {
             expected_repaired_manifest_tails: 1,
             ..short_write_fault("release", "manifest.frame.short_write", 1, Some(0), 1, 0)
+        },
+        FaultCase {
+            expected_repaired_manifest_tails: 1,
+            ..short_write_fault("evict", "manifest.frame.short_write", 1, Some(0), 1, 0)
+        },
+        FaultCase {
+            expected_completed_seals: 1,
+            expected_repaired_manifest_tails: 1,
+            ..short_write_fault(
+                "evict_active_segment",
+                "manifest.frame.short_write",
+                1,
+                Some(0),
+                1,
+                0,
+            )
         },
         atomic_short_write(files::CHECKPOINT_FILE),
         atomic_short_write(files::MANIFEST_LOG_FILE),
@@ -430,13 +558,17 @@ fn prepare(root: &Path, scenario: &str) {
     let mut storage = Storage::open(crash_config(root, bounded)).unwrap();
     match scenario {
         "create" => {}
-        "append" | "release" | "reclaim" | "compact" => {
+        "append" | "release" | "reclaim" | "compact" | "evict" | "evict_active_segment" => {
             append(&mut storage, Bytes::from_static(b"parent"));
             if scenario == "reclaim" {
                 release_all(&mut storage);
             }
         }
         "seal" => append(&mut storage, Bytes::from(vec![0x5a; 300])),
+        "evict_sealed_segment" => {
+            append(&mut storage, Bytes::from(vec![0x5a; 300]));
+            append(&mut storage, Bytes::from(vec![0xa5; 300]));
+        }
         _ => panic!("unknown crash scenario: {scenario}"),
     }
 }
@@ -459,6 +591,12 @@ fn crash_child() {
         "reclaim" => {
             storage.reclaim(ReclaimKind::Explicit).unwrap();
         }
+        "evict" => {
+            storage.evict_stream_oldest(STREAM, 1).unwrap();
+        }
+        "evict_sealed_segment" | "evict_active_segment" => {
+            storage.evict_oldest_segment().unwrap();
+        }
         _ => panic!("unknown crash scenario: {scenario}"),
     }
     panic!("scenario {scenario} completed without reaching the selected crash point");
@@ -478,6 +616,10 @@ fn fault_child() {
         "release" => release_all_result(&mut storage),
         "compact" => release_all_result(&mut storage).and_then(|()| storage.compact_manifest()),
         "reclaim" => storage.reclaim(ReclaimKind::Explicit).map(|_| ()),
+        "evict" => storage.evict_stream_oldest(STREAM, 1).map(|_| ()),
+        "evict_sealed_segment" | "evict_active_segment" => {
+            storage.evict_oldest_segment().map(|_| ())
+        }
         _ => panic!("unknown fault scenario: {scenario}"),
     };
     let error = result.expect_err("selected operation must observe the injected I/O error");

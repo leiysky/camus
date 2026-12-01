@@ -87,9 +87,14 @@ A bounded root preserves space for forward maintenance progress. Monitor:
 
 `Block` is backpressure, not data loss: an append waits outside the reactor
 queue while release and reclamation remain eligible. `RejectNew` is useful
-when the caller owns retry or spill policy. Neither mode evicts existing
-pending data. Camus has no per-stream quota or fairness guarantee; use separate
-roots or application admission for tenant isolation.
+when the caller owns retry or spill policy. Neither `Block` nor `RejectNew`
+evicts existing pending data. `DropOldest` is an opt-in ring policy that evicts
+whole oldest physical segments without reading payloads when bounded capacity
+is full, recording exact counts in `maintenance.evicted_*` and per-stream
+`StreamStats::evicted_*`. Camus has no per-stream quota or fairness guarantee;
+use separate roots (for example, one `RejectNew`/`Block` root for critical data
+and one `DropOldest` root for loss-tolerant bulk telemetry) or application
+admission when workloads need hard isolation.
 
 Device-full and quota failures are ordinary uncertain I/O errors. Leave enough
 filesystem headroom beyond Camus's configured total for filesystem metadata,

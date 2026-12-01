@@ -9,25 +9,50 @@ use crate::format::{
 };
 use crate::model::{PendingRecord, Record, RecordId, RootId, StreamId};
 use bytes::Bytes;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 #[cfg(test)]
 use std::io;
 use std::io::{IoSlice, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-#[derive(Clone, Debug)]
-pub(super) struct StoredRecord {
-    pub(super) stream_id: StreamId,
-    pub(super) sequence: u64,
-    pub(super) descriptor_offset: u64,
-    pub(super) metadata_offset: u64,
-    pub(super) metadata_len: u64,
-    pub(super) metadata_checksum: u64,
-    pub(super) payload_offset: u64,
-    pub(super) payload_len: u64,
-    pub(super) payload_checksum: u64,
-    pub(super) released: bool,
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StoredRecord {
+    pub(crate) stream_id: StreamId,
+    pub(crate) sequence: u64,
+    pub(crate) descriptor_offset: u64,
+    pub(crate) metadata_len: u64,
+    pub(crate) metadata_checksum: u64,
+    pub(crate) payload_len: u64,
+    pub(crate) payload_checksum: u64,
+}
+
+impl StoredRecord {
+    pub(crate) fn metadata_offset(self, path: &Path) -> Result<u64> {
+        self.descriptor_offset
+            .checked_add(RECORD_DESCRIPTOR_LEN)
+            .ok_or_else(|| {
+                Error::corruption(path, self.descriptor_offset, "metadata offset overflow")
+            })
+    }
+
+    pub(crate) fn payload_offset(self, path: &Path) -> Result<u64> {
+        self.metadata_offset(path)?
+            .checked_add(self.metadata_len)
+            .ok_or_else(|| {
+                Error::corruption(path, self.descriptor_offset, "payload offset overflow")
+            })
+    }
+
+    pub(crate) fn encoded_bytes(self, path: &Path) -> Result<u64> {
+        RECORD_DESCRIPTOR_LEN
+            .checked_add(self.metadata_len)
+            .and_then(|bytes| bytes.checked_add(self.payload_len))
+            .ok_or_else(|| {
+                Error::corruption(path, self.descriptor_offset, "encoded record byte overflow")
+            })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -39,12 +64,12 @@ pub(super) struct EpochBoundary {
 pub(super) struct Segment {
     pub(super) id: u64,
     pub(super) path: PathBuf,
-    pub(super) file: File,
+    pub(super) file: Arc<File>,
     pub(super) header: SegmentHeader,
     pub(super) header_bytes: [u8; SEGMENT_HEADER_LEN as usize],
     pub(super) file_len: u64,
-    pub(super) records: Vec<StoredRecord>,
-    unique_streams: usize,
+    pub(super) released: Vec<bool>,
+    pub(super) stream_max_sequences: BTreeMap<StreamId, u64>,
     pub(super) unreleased_records: u64,
     pub(super) epochs: Vec<EpochBoundary>,
     pub(super) footer: Option<SegmentFooter>,
@@ -149,7 +174,7 @@ impl Segment {
         expected_segment_id: u64,
         allow_active_tail_repair: bool,
         checkpoint_record_count: Option<u64>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Vec<StoredRecord>)> {
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -351,21 +376,24 @@ impl Segment {
         })?;
         let unreleased_records = u64::try_from(records.len())
             .map_err(|_| Error::corruption(&path, 0, "segment record count does not fit u64"))?;
-        let unique_streams = stream_sequences.len();
-        Ok(Self {
-            id: expected_segment_id,
-            path,
-            file,
-            header,
-            header_bytes,
-            file_len,
+        let released = vec![false; records.len()];
+        Ok((
+            Self {
+                id: expected_segment_id,
+                path,
+                file: Arc::new(file),
+                header,
+                header_bytes,
+                file_len,
+                released,
+                stream_max_sequences: stream_sequences,
+                unreleased_records,
+                epochs,
+                footer,
+                repaired_tail,
+            },
             records,
-            unique_streams,
-            unreleased_records,
-            epochs,
-            footer,
-            repaired_tail,
-        })
+        ))
     }
 
     pub(super) fn create(
@@ -374,7 +402,7 @@ impl Segment {
         segment_id: u64,
         created_at_unix_millis: u64,
         epochs: Vec<PreparedEpoch>,
-    ) -> Result<(Self, Vec<Vec<RecordId>>)> {
+    ) -> Result<(Self, Vec<StoredRecord>, Vec<Vec<RecordId>>)> {
         if epochs.is_empty() {
             return Err(Error::invalid_config(
                 "segment creation requires a first append group",
@@ -414,11 +442,16 @@ impl Segment {
 
         let mut offset = SEGMENT_HEADER_LEN;
         let mut records = Vec::new();
-        let mut stream_ids = BTreeSet::new();
+        let mut stream_max_sequences = BTreeMap::new();
         let mut boundaries = Vec::new();
         let mut ids = Vec::with_capacity(epochs.len());
         for written in write_epoch_group(&mut file, &temporary, offset, epochs)? {
-            stream_ids.extend(written.records.iter().map(|record| record.stream_id));
+            for record in &written.records {
+                stream_max_sequences
+                    .entry(record.stream_id)
+                    .and_modify(|seq: &mut u64| *seq = (*seq).max(record.sequence))
+                    .or_insert(record.sequence);
+            }
             ids.push(
                 written
                     .records
@@ -489,21 +522,23 @@ impl Segment {
         let unreleased_records = u64::try_from(records.len()).map_err(|_| {
             Error::corruption(&canonical, 0, "segment record count does not fit u64")
         })?;
+        let released = vec![false; records.len()];
         Ok((
             Self {
                 id: segment_id,
                 path: canonical,
-                file,
+                file: Arc::new(file),
                 header,
                 header_bytes,
                 file_len: offset,
-                records,
-                unique_streams: stream_ids.len(),
+                released,
+                stream_max_sequences,
                 unreleased_records,
                 epochs: boundaries,
                 footer: None,
                 repaired_tail: false,
             },
+            records,
             ids,
         ))
     }
@@ -512,14 +547,7 @@ impl Segment {
         &mut self,
         root_id: RootId,
         epochs: Vec<PreparedEpoch>,
-        new_streams: usize,
-    ) -> Result<Vec<Vec<RecordId>>> {
-        let unique_streams = self
-            .unique_streams
-            .checked_add(new_streams)
-            .ok_or_else(|| {
-                Error::corruption(&self.path, self.file_len, "segment stream count overflow")
-            })?;
+    ) -> Result<(Vec<StoredRecord>, Vec<Vec<RecordId>>)> {
         if self.footer.is_some() {
             return Err(Error::corruption(
                 &self.path,
@@ -527,7 +555,8 @@ impl Segment {
                 "cannot append to a physically sealed segment",
             ));
         }
-        self.file.seek(SeekFrom::End(0)).map_err(|error| {
+        let mut file_ref = &*self.file;
+        file_ref.seek(SeekFrom::End(0)).map_err(|error| {
             Error::io(
                 "seek active segment",
                 &self.path,
@@ -536,7 +565,7 @@ impl Segment {
             )
         })?;
         let mut offset = self.file_len;
-        let written_epochs = write_epoch_group(&mut self.file, &self.path, offset, epochs)?;
+        let written_epochs = write_epoch_group(&mut file_ref, &self.path, offset, epochs)?;
         offset = written_epochs
             .last()
             .map_or(offset, |written| written.end_offset);
@@ -560,17 +589,24 @@ impl Segment {
         #[cfg(test)]
         crate::test_crash::hit("segment.append.after_data_sync");
 
-        self.unique_streams = unique_streams;
+        let mut appended = Vec::new();
         let mut ids = Vec::with_capacity(written_epochs.len());
         for written in written_epochs {
+            let count = written.records.len();
             self.unreleased_records = self
                 .unreleased_records
-                .checked_add(u64::try_from(written.records.len()).map_err(|_| {
+                .checked_add(u64::try_from(count).map_err(|_| {
                     Error::corruption(&self.path, offset, "record count does not fit u64")
                 })?)
                 .ok_or_else(|| {
                     Error::corruption(&self.path, offset, "unreleased record count overflow")
                 })?;
+            for record in &written.records {
+                self.stream_max_sequences
+                    .entry(record.stream_id)
+                    .and_modify(|seq: &mut u64| *seq = (*seq).max(record.sequence))
+                    .or_insert(record.sequence);
+            }
             ids.push(
                 written
                     .records
@@ -578,27 +614,28 @@ impl Segment {
                     .map(|record| RecordId::from_parts(root_id, record.stream_id, record.sequence))
                     .collect(),
             );
-            self.records.extend(written.records);
+            self.released.resize(self.released.len() + count, false);
+            appended.extend(written.records);
             self.epochs.push(EpochBoundary {
-                record_count: u64::try_from(self.records.len()).map_err(|_| {
+                record_count: u64::try_from(self.released.len()).map_err(|_| {
                     Error::corruption(&self.path, offset, "segment record count does not fit u64")
                 })?,
                 commit: written.commit,
             });
         }
         self.file_len = offset;
-        Ok(ids)
+        Ok((appended, ids))
     }
 
     pub(super) fn refresh_unreleased_records(&mut self) -> Result<()> {
-        self.unreleased_records = u64::try_from(
-            self.records
-                .iter()
-                .filter(|record| !record.released)
-                .count(),
-        )
-        .map_err(|_| Error::corruption(&self.path, 0, "record count does not fit u64"))?;
+        self.unreleased_records =
+            u64::try_from(self.released.iter().filter(|released| !**released).count())
+                .map_err(|_| Error::corruption(&self.path, 0, "record count does not fit u64"))?;
         Ok(())
+    }
+
+    pub(super) fn record_count(&self) -> usize {
+        self.released.len()
     }
 
     pub(super) fn seal_data(&mut self) -> Result<SegmentFooter> {
@@ -626,7 +663,8 @@ impl Segment {
         let bytes = footer
             .encode()
             .map_err(|error| Error::corruption(&self.path, self.file_len, error.to_string()))?;
-        self.file.seek(SeekFrom::End(0)).map_err(|error| {
+        let mut file_ref = &*self.file;
+        file_ref.seek(SeekFrom::End(0)).map_err(|error| {
             Error::io(
                 "seek active segment for seal",
                 &self.path,
@@ -636,7 +674,7 @@ impl Segment {
         })?;
         #[cfg(test)]
         if let Some(error) = crate::test_crash::injected_io_error("segment.footer.short_write") {
-            self.file
+            file_ref
                 .write_all(&bytes[..bytes.len().div_ceil(2)])
                 .map_err(|error| {
                     Error::io(
@@ -653,7 +691,7 @@ impl Segment {
                 error,
             ));
         }
-        self.file.write_all(&bytes).map_err(|error| {
+        file_ref.write_all(&bytes).map_err(|error| {
             Error::io(
                 "write segment footer",
                 &self.path,
@@ -685,112 +723,6 @@ impl Segment {
         Ok(footer)
     }
 
-    pub(super) fn read_records(
-        &self,
-        root_id: RootId,
-        records: &[StoredRecord],
-    ) -> Result<Vec<PendingRecord>> {
-        let mut output = Vec::with_capacity(records.len());
-        let mut first = 0;
-        while first < records.len() {
-            let (end, span_end) =
-                contiguous_record_span(&self.path, records, first, MAX_COALESCED_READ_BYTES)?;
-            let span_start = records[first].descriptor_offset;
-            let span_len = span_end.checked_sub(span_start).ok_or_else(|| {
-                Error::corruption(&self.path, span_start, "record span underflow")
-            })?;
-            let span_len = usize::try_from(span_len).map_err(|_| {
-                Error::corruption(&self.path, span_start, "record span does not fit usize")
-            })?;
-            let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(span_len)
-                .map_err(|error| Error::Runtime {
-                    message: format!(
-                        "cannot reserve {span_len} coalesced record bytes from {}: {error}",
-                        self.path.display()
-                    ),
-                })?;
-            bytes.resize(span_len, 0);
-            read_exact_at(&self.file, &self.path, &mut bytes, span_start)?;
-            let bytes = Bytes::from(bytes);
-
-            for record in &records[first..end] {
-                let descriptor_range = span_range(
-                    &self.path,
-                    span_start,
-                    bytes.len(),
-                    record.descriptor_offset,
-                    RECORD_DESCRIPTOR_LEN,
-                    "record descriptor",
-                )?;
-                let descriptor =
-                    RecordDescriptor::decode(&bytes[descriptor_range]).map_err(|error| {
-                        Error::corruption(&self.path, record.descriptor_offset, error.to_string())
-                    })?;
-                if descriptor.metadata_len != record.metadata_len
-                    || descriptor.payload_len != record.payload_len
-                    || descriptor.metadata_checksum != record.metadata_checksum
-                    || descriptor.payload_checksum != record.payload_checksum
-                {
-                    return Err(Error::corruption(
-                        &self.path,
-                        record.descriptor_offset,
-                        "record descriptor changed after recovery",
-                    ));
-                }
-
-                let metadata_range = span_range(
-                    &self.path,
-                    span_start,
-                    bytes.len(),
-                    record.metadata_offset,
-                    record.metadata_len,
-                    "record metadata",
-                )?;
-                let payload_range = span_range(
-                    &self.path,
-                    span_start,
-                    bytes.len(),
-                    record.payload_offset,
-                    record.payload_len,
-                    "record payload",
-                )?;
-                if checksum(&bytes[metadata_range.clone()]) != record.metadata_checksum {
-                    return Err(Error::corruption(
-                        &self.path,
-                        record.metadata_offset,
-                        "record metadata checksum mismatch",
-                    ));
-                }
-                if checksum(&bytes[payload_range.clone()]) != record.payload_checksum {
-                    return Err(Error::corruption(
-                        &self.path,
-                        record.payload_offset,
-                        "record payload checksum mismatch",
-                    ));
-                }
-                let metadata = if metadata_range.is_empty() {
-                    Bytes::new()
-                } else {
-                    bytes.slice(metadata_range)
-                };
-                let payload = if payload_range.is_empty() {
-                    Bytes::new()
-                } else {
-                    bytes.slice(payload_range)
-                };
-                output.push(PendingRecord {
-                    id: RecordId::from_parts(root_id, record.stream_id, record.sequence),
-                    metadata,
-                    payload,
-                });
-            }
-            first = end;
-        }
-        Ok(output)
-    }
-
     pub(super) fn has_checkpoint_boundary(&self, record_count: u64) -> bool {
         self.epochs
             .iter()
@@ -798,8 +730,116 @@ impl Segment {
     }
 
     pub(super) fn unique_stream_count(&self) -> usize {
-        self.unique_streams
+        self.stream_max_sequences.len()
     }
+}
+
+pub(crate) fn read_records_from_file(
+    file: &File,
+    path: &Path,
+    root_id: RootId,
+    records: &[StoredRecord],
+) -> Result<Vec<PendingRecord>> {
+    let mut output = Vec::with_capacity(records.len());
+    let mut first = 0;
+    while first < records.len() {
+        let (end, span_end) =
+            contiguous_record_span(path, records, first, MAX_COALESCED_READ_BYTES)?;
+        let span_start = records[first].descriptor_offset;
+        let span_len = span_end
+            .checked_sub(span_start)
+            .ok_or_else(|| Error::corruption(path, span_start, "record span underflow"))?;
+        let span_len = usize::try_from(span_len)
+            .map_err(|_| Error::corruption(path, span_start, "record span does not fit usize"))?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(span_len)
+            .map_err(|error| Error::Runtime {
+                message: format!(
+                    "cannot reserve {span_len} coalesced record bytes from {}: {error}",
+                    path.display()
+                ),
+            })?;
+        bytes.resize(span_len, 0);
+        read_exact_at(file, path, &mut bytes, span_start)?;
+        let bytes = Bytes::from(bytes);
+
+        for record in &records[first..end] {
+            let metadata_offset = record.metadata_offset(path)?;
+            let payload_offset = record.payload_offset(path)?;
+            let descriptor_range = span_range(
+                path,
+                span_start,
+                bytes.len(),
+                record.descriptor_offset,
+                RECORD_DESCRIPTOR_LEN,
+                "record descriptor",
+            )?;
+            let descriptor =
+                RecordDescriptor::decode(&bytes[descriptor_range]).map_err(|error| {
+                    Error::corruption(path, record.descriptor_offset, error.to_string())
+                })?;
+            if descriptor.metadata_len != record.metadata_len
+                || descriptor.payload_len != record.payload_len
+                || descriptor.metadata_checksum != record.metadata_checksum
+                || descriptor.payload_checksum != record.payload_checksum
+            {
+                return Err(Error::corruption(
+                    path,
+                    record.descriptor_offset,
+                    "record descriptor changed after recovery",
+                ));
+            }
+
+            let metadata_range = span_range(
+                path,
+                span_start,
+                bytes.len(),
+                metadata_offset,
+                record.metadata_len,
+                "record metadata",
+            )?;
+            let payload_range = span_range(
+                path,
+                span_start,
+                bytes.len(),
+                payload_offset,
+                record.payload_len,
+                "record payload",
+            )?;
+            if checksum(&bytes[metadata_range.clone()]) != record.metadata_checksum {
+                return Err(Error::corruption(
+                    path,
+                    metadata_offset,
+                    "record metadata checksum mismatch",
+                ));
+            }
+            if checksum(&bytes[payload_range.clone()]) != record.payload_checksum {
+                return Err(Error::corruption(
+                    path,
+                    payload_offset,
+                    "record payload checksum mismatch",
+                ));
+            }
+            let metadata = if metadata_range.is_empty() {
+                Bytes::new()
+            } else {
+                bytes.slice(metadata_range)
+            };
+            let payload = if payload_range.is_empty() {
+                Bytes::new()
+            } else {
+                bytes.slice(payload_range)
+            };
+            output.push(PendingRecord {
+                id: RecordId::from_parts(root_id, record.stream_id, record.sequence),
+                metadata,
+                payload,
+            });
+        }
+        first = end;
+    }
+    Ok(output)
 }
 
 fn tail_repair_allowed(
@@ -841,34 +881,10 @@ fn contiguous_record_span(
 }
 
 fn record_end(path: &Path, record: &StoredRecord) -> Result<u64> {
-    let metadata_offset = record
-        .descriptor_offset
-        .checked_add(RECORD_DESCRIPTOR_LEN)
-        .ok_or_else(|| {
-            Error::corruption(path, record.descriptor_offset, "metadata offset overflow")
-        })?;
-    if metadata_offset != record.metadata_offset {
-        return Err(Error::corruption(
-            path,
-            record.descriptor_offset,
-            "stored metadata offset is not canonical",
-        ));
-    }
-    let payload_offset = metadata_offset
-        .checked_add(record.metadata_len)
-        .ok_or_else(|| {
-            Error::corruption(path, record.metadata_offset, "payload offset overflow")
-        })?;
-    if payload_offset != record.payload_offset {
-        return Err(Error::corruption(
-            path,
-            record.metadata_offset,
-            "stored payload offset is not canonical",
-        ));
-    }
+    let payload_offset = record.payload_offset(path)?;
     payload_offset
         .checked_add(record.payload_len)
-        .ok_or_else(|| Error::corruption(path, record.payload_offset, "record end overflow"))
+        .ok_or_else(|| Error::corruption(path, payload_offset, "record end overflow"))
 }
 
 fn span_range(
@@ -971,13 +987,10 @@ fn scan_epoch(file: &File, path: &Path, start: u64, file_len: u64) -> Result<Sca
                 .checked_add(index)
                 .ok_or_else(|| Error::corruption(path, offset, "record sequence overflows u64"))?,
             descriptor_offset: offset,
-            metadata_offset,
             metadata_len: descriptor.metadata_len,
             metadata_checksum: descriptor.metadata_checksum,
-            payload_offset,
             payload_len: descriptor.payload_len,
             payload_checksum: descriptor.payload_checksum,
-            released: false,
         });
         descriptors.push(bytes);
         offset = end;
@@ -1136,13 +1149,10 @@ fn prepare_epoch_write(path: &Path, start: u64, epoch: PreparedEpoch) -> Result<
                 .checked_add(index)
                 .ok_or_else(|| Error::corruption(path, offset, "record sequence overflows u64"))?,
             descriptor_offset: offset,
-            metadata_offset,
             metadata_len: descriptor.metadata_len,
             metadata_checksum: descriptor.metadata_checksum,
-            payload_offset,
             payload_len: descriptor.payload_len,
             payload_checksum: descriptor.payload_checksum,
-            released: false,
         });
         offset = payload_offset
             .checked_add(descriptor.payload_len)

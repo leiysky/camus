@@ -13,8 +13,8 @@ use crate::format::{
     RECORD_DESCRIPTOR_LEN, ROOT_SUPERBLOCK_LEN, SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN,
 };
 use crate::model::{
-    CommitStats, MaintenanceStats, PendingSnapshot, ReadLimits, ReclaimReport, Record, RecordId,
-    RecoveryStats, RootId, StorageStats, StreamId, StreamStats,
+    CommitStats, EvictReport, MaintenanceStats, PendingSnapshot, ReadLimits, ReclaimReport, Record,
+    RecordId, RecoveryStats, RootId, StorageStats, StreamId, StreamStats,
 };
 use files::{
     acquire_lock, atomic_replace, ensure_root_directory, ensure_segments_directory, file_len,
@@ -22,10 +22,14 @@ use files::{
     sync_directory, RootLock, CHECKPOINT_FILE, MANIFEST_LOG_FILE, ROOT_FILE, ROOT_TEMP_FILE,
 };
 use manifest::{checkpoint_from_state, ControlRecovery, Manifest};
-use segment::{validate_removed_segment_header, PreparedEpoch, Segment, StoredRecord};
+use segment::{
+    read_records_from_file, validate_removed_segment_header, PreparedEpoch, Segment, StoredRecord,
+};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const AUTOMATIC_RECLAIM_SEGMENTS_PER_JOB: usize = 4;
@@ -85,9 +89,188 @@ enum SealReason {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct RecordPointer {
-    segment_id: u64,
-    ordinal: usize,
+pub(crate) struct RecordPointer {
+    pub(crate) segment_id: u64,
+    pub(crate) ordinal: usize,
+}
+
+pub(crate) struct ReadableSegment {
+    pub(crate) path: PathBuf,
+    pub(crate) file: Arc<File>,
+    pub(crate) records: Vec<StoredRecord>,
+}
+
+#[derive(Default)]
+pub(crate) struct PublishedStreamState {
+    pub(crate) highwater: Option<u64>,
+    pub(crate) pending: BTreeMap<u64, RecordPointer>,
+    pub(crate) pending_payload_bytes: u64,
+    pub(crate) evicted_records: u64,
+    pub(crate) evicted_payload_bytes: u64,
+}
+
+impl PublishedStreamState {
+    pub(crate) fn stats(&self) -> StreamStats {
+        StreamStats {
+            durable_known: self.highwater.is_some(),
+            pending_records: u64::try_from(self.pending.len()).unwrap_or(u64::MAX),
+            pending_payload_bytes: self.pending_payload_bytes,
+            evicted_records: self.evicted_records,
+            evicted_payload_bytes: self.evicted_payload_bytes,
+        }
+    }
+
+    pub(crate) fn has_pending_after(&self, after_sequence: Option<u64>) -> bool {
+        match after_sequence {
+            None => !self.pending.is_empty(),
+            Some(sequence) => self
+                .pending
+                .last_key_value()
+                .is_some_and(|(&last, _)| last > sequence),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PublishedState {
+    pub(crate) storage: StorageStats,
+    pub(crate) commits: CommitStats,
+    pub(crate) maintenance: MaintenanceStats,
+    pub(crate) recovery: RecoveryStats,
+    pub(crate) known_streams: Vec<StreamId>,
+    pub(crate) segments: BTreeMap<u64, ReadableSegment>,
+    pub(crate) streams: BTreeMap<StreamId, PublishedStreamState>,
+}
+
+pub(crate) struct ReadSegmentBatch {
+    path: PathBuf,
+    file: Arc<File>,
+    records: Vec<StoredRecord>,
+}
+
+pub(crate) struct ReadPlan {
+    root_id: RootId,
+    batches: Vec<ReadSegmentBatch>,
+}
+
+impl ReadPlan {
+    pub(crate) fn execute(self) -> Result<PendingSnapshot> {
+        let total = self.batches.iter().map(|batch| batch.records.len()).sum();
+        let mut records = Vec::with_capacity(total);
+        for batch in &self.batches {
+            records.extend(read_records_from_file(
+                &batch.file,
+                &batch.path,
+                self.root_id,
+                &batch.records,
+            )?);
+        }
+        Ok(PendingSnapshot::new(records))
+    }
+}
+
+impl PublishedState {
+    pub(crate) fn validate_cursor(
+        &self,
+        root_id: RootId,
+        stream_id: StreamId,
+        after: Option<RecordId>,
+    ) -> Result<Option<u64>> {
+        let Some(cursor) = after else {
+            return Ok(None);
+        };
+        if cursor.root_id() != root_id || cursor.stream_id() != stream_id {
+            return Err(Error::RecordIdScopeMismatch {
+                id: cursor,
+                expected_stream: stream_id,
+            });
+        }
+        let highwater = self
+            .streams
+            .get(&stream_id)
+            .and_then(|stream| stream.highwater);
+        if highwater.is_none_or(|value| cursor.sequence() > value) {
+            return Err(Error::UnknownRecordId { id: cursor });
+        }
+        Ok(Some(cursor.sequence()))
+    }
+
+    pub(crate) fn prepare_read(
+        &self,
+        root_id: RootId,
+        stream_id: StreamId,
+        after: Option<RecordId>,
+        limits: ReadLimits,
+        segments_directory: &Path,
+    ) -> Result<Option<ReadPlan>> {
+        if limits.max_records == 0 {
+            return Err(Error::InvalidReadLimits);
+        }
+        let after_sequence = self.validate_cursor(root_id, stream_id, after)?;
+        let Some(stream) = self.streams.get(&stream_id) else {
+            return Ok(None);
+        };
+        let range = match after_sequence {
+            Some(sequence) => stream
+                .pending
+                .range((Bound::Excluded(sequence), Bound::Unbounded)),
+            None => stream.pending.range(..),
+        };
+        let mut batches = Vec::<ReadSegmentBatch>::new();
+        let mut payload_bytes = 0_u64;
+        for (sequence, pointer) in range.take(limits.max_records) {
+            let segment = self.segments.get(&pointer.segment_id).ok_or_else(|| {
+                Error::corruption(
+                    segments_directory,
+                    0,
+                    "pending index points to missing segment",
+                )
+            })?;
+            let record = segment
+                .records
+                .get(pointer.ordinal)
+                .copied()
+                .ok_or_else(|| {
+                    Error::corruption(
+                        &segment.path,
+                        0,
+                        "pending index points outside segment records",
+                    )
+                })?;
+            let projected = payload_bytes
+                .checked_add(record.payload_len)
+                .ok_or_else(|| {
+                    Error::corruption(
+                        &segment.path,
+                        record.descriptor_offset,
+                        "read payload byte count overflow",
+                    )
+                })?;
+            if projected > limits.max_bytes {
+                if batches.is_empty() {
+                    return Err(Error::ReadLimitTooSmall {
+                        id: RecordId::from_parts(root_id, stream_id, *sequence),
+                        required_bytes: record.payload_len,
+                        max_bytes: limits.max_bytes,
+                    });
+                }
+                break;
+            }
+            payload_bytes = projected;
+            match batches.last_mut() {
+                Some(last) if last.path == segment.path => last.records.push(record),
+                _ => batches.push(ReadSegmentBatch {
+                    path: segment.path.clone(),
+                    file: segment.file.clone(),
+                    records: vec![record],
+                }),
+            }
+        }
+        if batches.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(ReadPlan { root_id, batches }))
+    }
 }
 
 #[derive(Default)]
@@ -97,8 +280,6 @@ struct StreamState {
     // Used only for equality with the current active segment. Segment IDs are
     // never reused, so reclamation does not need to repair this marker.
     last_segment_id: Option<u64>,
-    pending: BTreeMap<u64, RecordPointer>,
-    pending_payload_bytes: u64,
 }
 
 pub(crate) struct Storage {
@@ -111,6 +292,7 @@ pub(crate) struct Storage {
     segments: BTreeMap<u64, Segment>,
     active_segment: Option<u64>,
     streams: BTreeMap<StreamId, StreamState>,
+    published: Arc<RwLock<PublishedState>>,
     next_segment_id: u64,
     actual_file_bytes: u64,
     durable_streams: u64,
@@ -121,6 +303,8 @@ pub(crate) struct Storage {
     commits: CommitStats,
     maintenance: MaintenanceStats,
     recovery: RecoveryStats,
+    state_changed: bool,
+    defer_stats_publication: bool,
 }
 
 impl Storage {
@@ -150,7 +334,73 @@ impl Storage {
         storage.actual_file_bytes = storage.calculate_actual_file_bytes_from_disk()?;
         storage.recovery.elapsed = started.elapsed();
         storage.validate_capacity()?;
+        storage.sync_published_stats()?;
+        storage.state_changed = false;
         Ok(storage)
+    }
+
+    pub(crate) fn published(&self) -> Arc<RwLock<PublishedState>> {
+        self.published.clone()
+    }
+
+    pub(crate) fn segments_directory(&self) -> &Path {
+        &self.segments_directory
+    }
+
+    pub(crate) fn set_defer_stats_publication(&mut self, defer: bool) {
+        self.defer_stats_publication = defer;
+    }
+
+    pub(crate) fn take_state_changed(&mut self) -> bool {
+        std::mem::replace(&mut self.state_changed, false)
+    }
+
+    pub(crate) fn manifest_has_uncompacted_frames(&self) -> bool {
+        self.manifest.file_len() > MANIFEST_LOG_HEADER_LEN
+    }
+
+    pub(crate) fn compact_manifest_for_capacity(&mut self) -> Result<bool> {
+        if !self.manifest_has_uncompacted_frames() {
+            return Ok(false);
+        }
+        let current_control_bytes = self.manifest.control_file_len()?;
+        let projected_control_bytes = self
+            .projected_checkpoint_bytes_current()?
+            .checked_add(MANIFEST_LOG_HEADER_LEN)
+            .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
+        if projected_control_bytes >= current_control_bytes {
+            return Ok(false);
+        }
+        self.compact_manifest()?;
+        self.sync_published_stats()?;
+        Ok(true)
+    }
+
+    fn projected_checkpoint_bytes_current(&self) -> Result<u64> {
+        let stream_count = u64::try_from(
+            self.streams
+                .values()
+                .filter(|stream| stream.highwater.is_some())
+                .count(),
+        )
+        .map_err(|_| Error::invalid_config("stream count does not fit u64"))?;
+        let mut checkpoint = CHECKPOINT_HEADER_LEN
+            .checked_add(24)
+            .and_then(|bytes| bytes.checked_add(stream_count.checked_mul(16)?))
+            .ok_or_else(|| Error::invalid_config("checkpoint projection overflow"))?;
+        for segment in self.segments.values() {
+            let records = u64::try_from(segment.record_count())
+                .map_err(|_| Error::invalid_config("record count does not fit u64"))?;
+            let bitmap_bytes = records
+                .div_ceil(64)
+                .checked_mul(8)
+                .ok_or_else(|| Error::invalid_config("checkpoint bitmap projection overflow"))?;
+            checkpoint = checkpoint
+                .checked_add(72)
+                .and_then(|bytes| bytes.checked_add(bitmap_bytes))
+                .ok_or_else(|| Error::invalid_config("checkpoint projection overflow"))?;
+        }
+        Ok(checkpoint)
     }
 
     fn recover_segments(
@@ -164,6 +414,7 @@ impl Storage {
         let (disk_segments, completed_deletions, removed_segment_temporaries) =
             enumerate_segments(&segments_directory, root_id, &control)?;
         let mut segments = BTreeMap::new();
+        let mut scanned_records = BTreeMap::new();
         let mut missing_seals = Vec::new();
         let mut active_candidates = Vec::new();
 
@@ -173,7 +424,7 @@ impl Storage {
                 .is_none_or(|segment| matches!(segment.lifecycle, SegmentLifecycle::Active));
             let checkpoint_record_count =
                 expected.and_then(|segment| segment.checkpoint_record_count);
-            let segment = Segment::scan(
+            let (segment, records) = Segment::scan(
                 path,
                 root_id,
                 segment_id,
@@ -206,6 +457,7 @@ impl Storage {
                 (None, None) => active_candidates.push(segment_id),
             }
             segments.insert(segment_id, segment);
+            scanned_records.insert(segment_id, records);
         }
 
         for segment_id in control.live_segments.keys() {
@@ -263,7 +515,7 @@ impl Storage {
                 total.saturating_add(u64::try_from(segment.epochs.len()).unwrap_or(u64::MAX))
             }),
             records_scanned: segments.values().fold(0_u64, |total, segment| {
-                total.saturating_add(u64::try_from(segment.records.len()).unwrap_or(u64::MAX))
+                total.saturating_add(u64::try_from(segment.record_count()).unwrap_or(u64::MAX))
             }),
             repaired_active_tails: segments
                 .values()
@@ -287,6 +539,7 @@ impl Storage {
             segments,
             active_segment,
             streams: BTreeMap::new(),
+            published: Arc::new(RwLock::new(PublishedState::default())),
             next_segment_id: 0,
             actual_file_bytes: 0,
             durable_streams: 0,
@@ -297,8 +550,11 @@ impl Storage {
             commits: CommitStats::default(),
             maintenance: MaintenanceStats::default(),
             recovery,
+            state_changed: false,
+            defer_stats_publication: false,
         };
         storage.rebuild_indexes(
+            scanned_records,
             &control.checkpoint_stream_highwaters,
             &control.stream_highwaters,
             &control.live_segments,
@@ -325,19 +581,34 @@ impl Storage {
                 .count(),
         )
         .map_err(|_| Error::invalid_config("stream count does not fit u64"))?;
-        self.pending_records =
-            self.streams.values().try_fold(0_u64, |total, stream| {
-                total
-                    .checked_add(u64::try_from(stream.pending.len()).map_err(|_| {
-                        Error::invalid_config("pending record count does not fit u64")
-                    })?)
-                    .ok_or_else(|| Error::invalid_config("pending record count overflow"))
-            })?;
-        self.pending_payload_bytes = self.streams.values().try_fold(0_u64, |total, stream| {
-            total
-                .checked_add(stream.pending_payload_bytes)
-                .ok_or_else(|| Error::invalid_config("pending payload byte count overflow"))
-        })?;
+        {
+            let published = self
+                .published
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.pending_records =
+                published
+                    .streams
+                    .values()
+                    .try_fold(0_u64, |total, stream| {
+                        total
+                            .checked_add(u64::try_from(stream.pending.len()).map_err(|_| {
+                                Error::invalid_config("pending record count does not fit u64")
+                            })?)
+                            .ok_or_else(|| Error::invalid_config("pending record count overflow"))
+                    })?;
+            self.pending_payload_bytes =
+                published
+                    .streams
+                    .values()
+                    .try_fold(0_u64, |total, stream| {
+                        total
+                            .checked_add(stream.pending_payload_bytes)
+                            .ok_or_else(|| {
+                                Error::invalid_config("pending payload byte count overflow")
+                            })
+                    })?;
+        }
         self.reclaimable_segments = 0;
         self.reclaimable_bytes = 0;
         for segment in self.segments.values() {
@@ -351,6 +622,7 @@ impl Storage {
 
     fn rebuild_indexes(
         &mut self,
+        mut scanned_records: BTreeMap<u64, Vec<StoredRecord>>,
         checkpoint_stream_highwaters: &BTreeMap<StreamId, u64>,
         durable_stream_highwaters: &BTreeMap<StreamId, u64>,
         control_segments: &BTreeMap<u64, manifest::ControlSegment>,
@@ -374,7 +646,7 @@ impl Storage {
             let baseline = control_segment
                 .and_then(|segment| segment.checkpoint_record_count)
                 .unwrap_or(0);
-            let record_count = u64::try_from(segment.records.len()).map_err(|_| {
+            let record_count = u64::try_from(segment.record_count()).map_err(|_| {
                 Error::corruption(&segment.path, 0, "segment record count does not fit u64")
             })?;
             if baseline > record_count
@@ -407,8 +679,8 @@ impl Storage {
                         format!("invalid checkpoint release state: {error}"),
                     )
                 })?;
-                for (record, released) in segment.records.iter_mut().zip(flags) {
-                    record.released = released;
+                for (slot, released) in segment.released.iter_mut().zip(flags) {
+                    *slot = released;
                 }
             }
             baseline_counts.insert(*segment_id, baseline);
@@ -426,7 +698,7 @@ impl Storage {
         for segment_id in all_ids {
             if let Some(segment) = self.segments.get(&segment_id) {
                 let path = segment.path.clone();
-                let records = segment.records.clone();
+                let records = &scanned_records[&segment_id];
                 let baseline = baseline_counts[&segment_id];
                 for (ordinal, record) in records.iter().enumerate() {
                     if !identities.insert((record.stream_id, record.sequence)) {
@@ -531,15 +803,19 @@ impl Storage {
                         self.segments
                             .get_mut(&pointer.segment_id)
                             .expect("recovered record segment exists")
-                            .records[pointer.ordinal]
-                            .released = true;
+                            .released[pointer.ordinal] = true;
                     }
                 }
             }
         }
 
+        let mut published_streams = BTreeMap::<StreamId, PublishedStreamState>::new();
+        let mut published_segments = BTreeMap::<u64, ReadableSegment>::new();
         for (segment_id, segment) in &self.segments {
-            for (ordinal, record) in segment.records.iter().enumerate() {
+            let records = scanned_records
+                .remove(segment_id)
+                .expect("scanned segment records exist");
+            for (ordinal, record) in records.iter().enumerate() {
                 let stream = self.streams.entry(record.stream_id).or_default();
                 if stream
                     .highwater
@@ -551,26 +827,36 @@ impl Storage {
                         "record exceeds recovered stream high-water",
                     ));
                 }
-                if !record.released {
-                    stream.pending.insert(
+                if !segment.released[ordinal] {
+                    let payload_offset = record.payload_offset(&segment.path)?;
+                    let pub_stream = published_streams.entry(record.stream_id).or_default();
+                    pub_stream.pending.insert(
                         record.sequence,
                         RecordPointer {
                             segment_id: *segment_id,
                             ordinal,
                         },
                     );
-                    stream.pending_payload_bytes = stream
+                    pub_stream.pending_payload_bytes = pub_stream
                         .pending_payload_bytes
                         .checked_add(record.payload_len)
                         .ok_or_else(|| {
                             Error::corruption(
                                 &segment.path,
-                                record.payload_offset,
+                                payload_offset,
                                 "pending payload byte count overflow",
                             )
                         })?;
                 }
             }
+            published_segments.insert(
+                *segment_id,
+                ReadableSegment {
+                    path: segment.path.clone(),
+                    file: segment.file.clone(),
+                    records,
+                },
+            );
         }
 
         for (stream_id, persisted) in durable_stream_highwaters {
@@ -589,6 +875,21 @@ impl Storage {
                 stream.persisted_highwater = Some(*persisted);
             }
         }
+
+        let mut known_streams = Vec::new();
+        for (&stream_id, stream) in &self.streams {
+            if let Some(highwater) = stream.highwater {
+                known_streams.push(stream_id);
+                published_streams.entry(stream_id).or_default().highwater = Some(highwater);
+            }
+        }
+        let mut published = self
+            .published
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        published.segments = published_segments;
+        published.streams = published_streams;
+        published.known_streams = known_streams;
         Ok(())
     }
 
@@ -690,34 +991,27 @@ impl Storage {
             }
         }
 
-        let (output, previous_segment_bytes, current_segment_bytes) =
+        let (output, segment_id, start, appended, previous_segment_bytes, current_segment_bytes) =
             if let Some(active) = self.active_segment {
                 let previous_segment_bytes = self.segments[&active].file_len;
-                let start = self.segments[&active].records.len();
-                let appended_streams = prepared
-                    .iter()
-                    .map(|epoch| epoch.stream_id)
-                    .collect::<BTreeSet<_>>();
-                let new_streams = appended_streams
-                    .iter()
-                    .filter(|stream_id| {
-                        self.streams
-                            .get(stream_id)
-                            .and_then(|stream| stream.last_segment_id)
-                            != Some(active)
-                    })
-                    .count();
-                let ids = self
+                let start = self.segments[&active].record_count();
+                let (appended, ids) = self
                     .segments
                     .get_mut(&active)
                     .expect("active segment exists")
-                    .append(self.root_id, prepared, new_streams)?;
-                self.index_durable_records(active, start)?;
-                (ids, previous_segment_bytes, self.segments[&active].file_len)
+                    .append(self.root_id, prepared)?;
+                (
+                    ids,
+                    active,
+                    start,
+                    appended,
+                    previous_segment_bytes,
+                    self.segments[&active].file_len,
+                )
             } else {
                 let segment_id = self.allocate_segment_id()?;
                 let created_at = unix_millis()?;
-                let (segment, ids) = Segment::create(
+                let (segment, appended, ids) = Segment::create(
                     &self.segments_directory,
                     self.root_id,
                     segment_id,
@@ -727,8 +1021,7 @@ impl Storage {
                 let current_segment_bytes = segment.file_len;
                 self.segments.insert(segment_id, segment);
                 self.active_segment = Some(segment_id);
-                self.index_durable_records(segment_id, 0)?;
-                (ids, 0, current_segment_bytes)
+                (ids, segment_id, 0, appended, 0, current_segment_bytes)
             };
         self.replace_actual_file_bytes(previous_segment_bytes, current_segment_bytes)?;
         self.commits.append_groups = self.commits.append_groups.saturating_add(1);
@@ -741,6 +1034,8 @@ impl Storage {
         self.commits.max_append_units = self.commits.max_append_units.max(unit_count);
         self.commits.max_append_encoded_bytes =
             self.commits.max_append_encoded_bytes.max(group_bytes);
+        self.index_durable_records(segment_id, start, appended)?;
+        self.sync_published_stats()?;
         Ok(output)
     }
 
@@ -775,130 +1070,128 @@ impl Storage {
         Ok(now.saturating_sub(self.segments[&active].header.created_at_unix_millis) >= age)
     }
 
-    fn index_durable_records(&mut self, segment_id: u64, start: usize) -> Result<()> {
-        let records = self.segments[&segment_id].records[start..].to_vec();
-        for (relative, record) in records.into_iter().enumerate() {
-            let ordinal = start.checked_add(relative).ok_or_else(|| {
-                Error::corruption(
-                    &self.segments[&segment_id].path,
-                    0,
-                    "record ordinal overflow",
-                )
-            })?;
+    fn index_durable_records(
+        &mut self,
+        segment_id: u64,
+        start: usize,
+        records: Vec<StoredRecord>,
+    ) -> Result<()> {
+        let path = self.segments[&segment_id].path.clone();
+        let file = self.segments[&segment_id].file.clone();
+        let mut published = self
+            .published
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (relative, record) in records.iter().copied().enumerate() {
+            let ordinal = start
+                .checked_add(relative)
+                .ok_or_else(|| Error::corruption(&path, 0, "record ordinal overflow"))?;
             let stream = self.streams.entry(record.stream_id).or_default();
             let became_durable = stream.highwater.is_none();
             let expected = stream.highwater.map_or(0, |value| value.saturating_add(1));
             if stream.highwater == Some(u64::MAX) || record.sequence != expected {
                 return Err(Error::corruption(
-                    &self.segments[&segment_id].path,
+                    &path,
                     record.descriptor_offset,
                     "durable append produced a noncontiguous stream sequence",
                 ));
             }
             stream.highwater = Some(record.sequence);
             stream.last_segment_id = Some(segment_id);
-            stream.pending.insert(
+            let pub_stream = published.streams.entry(record.stream_id).or_default();
+            pub_stream.highwater = Some(record.sequence);
+            pub_stream.pending.insert(
                 record.sequence,
                 RecordPointer {
                     segment_id,
                     ordinal,
                 },
             );
-            stream.pending_payload_bytes = stream
+            pub_stream.pending_payload_bytes = pub_stream
                 .pending_payload_bytes
                 .checked_add(record.payload_len)
-                .ok_or_else(|| {
-                    Error::corruption(
-                        &self.segments[&segment_id].path,
-                        0,
-                        "pending payload bytes overflow",
-                    )
-                })?;
+                .ok_or_else(|| Error::corruption(&path, 0, "pending payload bytes overflow"))?;
             if became_durable {
                 self.durable_streams = self.durable_streams.saturating_add(1);
+                if let Err(index) = published.known_streams.binary_search(&record.stream_id) {
+                    published.known_streams.insert(index, record.stream_id);
+                }
             }
             self.pending_records = self.pending_records.saturating_add(1);
             self.pending_payload_bytes = self
                 .pending_payload_bytes
                 .checked_add(record.payload_len)
                 .ok_or_else(|| {
-                    Error::corruption(
-                        &self.segments[&segment_id].path,
-                        0,
-                        "root pending payload bytes overflow",
-                    )
+                    Error::corruption(&path, 0, "root pending payload bytes overflow")
                 })?;
         }
+        published
+            .segments
+            .entry(segment_id)
+            .and_modify(|segment| segment.records.extend_from_slice(&records))
+            .or_insert(ReadableSegment {
+                path,
+                file,
+                records,
+            });
         Ok(())
     }
 
+    pub(crate) fn sync_published_stats(&mut self) -> Result<()> {
+        if self.defer_stats_publication {
+            return Ok(());
+        }
+        self.flush_published_stats()
+    }
+
+    pub(crate) fn flush_published_stats(&mut self) -> Result<()> {
+        let storage_stats = self.storage_stats()?;
+        let mut published = self
+            .published
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if published.storage != storage_stats
+            || published.commits != self.commits
+            || published.maintenance != self.maintenance
+            || published.recovery != self.recovery
+        {
+            self.state_changed = true;
+        }
+        published.storage = storage_stats;
+        published.commits = self.commits;
+        published.maintenance = self.maintenance;
+        published.recovery = self.recovery;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn read(
         &self,
         stream_id: StreamId,
         limits: ReadLimits,
     ) -> Result<Option<PendingSnapshot>> {
-        if limits.max_records == 0 {
-            return Err(Error::InvalidReadLimits);
-        }
-        let Some(stream) = self.streams.get(&stream_id) else {
-            return Ok(None);
-        };
-        let mut selected = Vec::<StoredRecord>::new();
-        let mut segment_groups = Vec::<(u64, usize)>::new();
-        let mut payload_bytes = 0_u64;
-        for (sequence, pointer) in stream.pending.iter().take(limits.max_records) {
-            let record = self
-                .segments
-                .get(&pointer.segment_id)
-                .and_then(|segment| segment.records.get(pointer.ordinal))
-                .ok_or_else(|| {
-                    Error::corruption(
-                        &self.segments_directory,
-                        0,
-                        "pending index points outside a segment",
-                    )
-                })?;
-            let projected = payload_bytes
-                .checked_add(record.payload_len)
-                .ok_or_else(|| {
-                    Error::corruption(
-                        &self.segments[&pointer.segment_id].path,
-                        record.payload_offset,
-                        "read payload byte count overflow",
-                    )
-                })?;
-            if projected > limits.max_bytes {
-                if selected.is_empty() {
-                    return Err(Error::ReadLimitTooSmall {
-                        id: RecordId::from_parts(self.root_id, stream_id, *sequence),
-                        required_bytes: record.payload_len,
-                        max_bytes: limits.max_bytes,
-                    });
-                }
-                break;
-            }
-            payload_bytes = projected;
-            if segment_groups
-                .last()
-                .is_none_or(|(segment_id, _)| *segment_id != pointer.segment_id)
-            {
-                segment_groups.push((pointer.segment_id, selected.len()));
-            }
-            selected.push(record.clone());
-        }
-        if selected.is_empty() {
-            return Ok(None);
-        }
-        let mut records = Vec::with_capacity(selected.len());
-        for (index, (segment_id, start)) in segment_groups.iter().copied().enumerate() {
-            let end = segment_groups
-                .get(index + 1)
-                .map_or(selected.len(), |(_, start)| *start);
-            records.extend(
-                self.segments[&segment_id].read_records(self.root_id, &selected[start..end])?,
-            );
-        }
-        Ok(Some(PendingSnapshot::new(records)))
+        self.read_after(stream_id, None, limits)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_after(
+        &self,
+        stream_id: StreamId,
+        after: Option<RecordId>,
+        limits: ReadLimits,
+    ) -> Result<Option<PendingSnapshot>> {
+        let plan = self
+            .published
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .prepare_read(
+                self.root_id,
+                stream_id,
+                after,
+                limits,
+                &self.segments_directory,
+            )?;
+        plan.map(ReadPlan::execute).transpose()
     }
 
     pub(crate) fn release_group(&mut self, units: Vec<ReleaseUnit>) -> Result<()> {
@@ -908,39 +1201,45 @@ impl Storage {
         let mut release_units = 0_u64;
         let mut release_records = 0_u64;
         let mut release_encoded_bytes = 0_u64;
-        for unit in units {
-            self.validate_release(&unit)?;
-            let stream = self.streams.get(&unit.stream_id);
-            let mut sequences = unit
-                .ids
-                .iter()
-                .map(|id| id.sequence())
-                .filter(|sequence| {
-                    stream.is_some_and(|state| state.pending.contains_key(sequence))
-                        && scheduled.insert((unit.stream_id, *sequence))
-                })
-                .collect::<Vec<_>>();
-            sequences.sort_unstable();
-            sequences.dedup();
-            if sequences.is_empty() {
-                continue;
+        {
+            let published = self
+                .published
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for unit in units {
+                self.validate_release(&unit)?;
+                let stream = published.streams.get(&unit.stream_id);
+                let mut sequences = unit
+                    .ids
+                    .iter()
+                    .map(|id| id.sequence())
+                    .filter(|sequence| {
+                        stream.is_some_and(|state| state.pending.contains_key(sequence))
+                            && scheduled.insert((unit.stream_id, *sequence))
+                    })
+                    .collect::<Vec<_>>();
+                sequences.sort_unstable();
+                sequences.dedup();
+                if sequences.is_empty() {
+                    continue;
+                }
+                let ranges = coalesce_sequences(&sequences);
+                release_units = release_units.saturating_add(1);
+                release_records = release_records
+                    .saturating_add(u64::try_from(sequences.len()).unwrap_or(u64::MAX));
+                let range_count = u64::try_from(ranges.len())
+                    .map_err(|_| Error::invalid_config("release range count does not fit u64"))?;
+                let frame_bytes = MANIFEST_FRAME_HEADER_LEN
+                    .checked_add(24)
+                    .and_then(|bytes| bytes.checked_add(range_count.checked_mul(16)?))
+                    .ok_or_else(|| Error::invalid_config("release frame byte count overflow"))?;
+                release_encoded_bytes = release_encoded_bytes.saturating_add(frame_bytes);
+                bodies.push(ManifestBody::Release(ReleaseBody {
+                    stream_id: unit.stream_id,
+                    ranges,
+                }));
+                applications.push((unit.stream_id, sequences));
             }
-            let ranges = coalesce_sequences(&sequences);
-            release_units = release_units.saturating_add(1);
-            release_records =
-                release_records.saturating_add(u64::try_from(sequences.len()).unwrap_or(u64::MAX));
-            let range_count = u64::try_from(ranges.len())
-                .map_err(|_| Error::invalid_config("release range count does not fit u64"))?;
-            let frame_bytes = MANIFEST_FRAME_HEADER_LEN
-                .checked_add(24)
-                .and_then(|bytes| bytes.checked_add(range_count.checked_mul(16)?))
-                .ok_or_else(|| Error::invalid_config("release frame byte count overflow"))?;
-            release_encoded_bytes = release_encoded_bytes.saturating_add(frame_bytes);
-            bodies.push(ManifestBody::Release(ReleaseBody {
-                stream_id: unit.stream_id,
-                ranges,
-            }));
-            applications.push((unit.stream_id, sequences));
         }
         if bodies.is_empty() {
             return Ok(());
@@ -960,13 +1259,95 @@ impl Storage {
             .commits
             .max_release_encoded_bytes
             .max(release_encoded_bytes);
-        for (stream_id, sequences) in applications {
-            for sequence in sequences {
-                self.mark_record_released(stream_id, sequence);
-            }
-        }
+        self.apply_pending_removals(&applications, false);
         self.maybe_compact_manifest()?;
+        self.sync_published_stats()?;
         Ok(())
+    }
+
+    pub(crate) fn evict_stream_oldest(
+        &mut self,
+        stream_id: StreamId,
+        min_encoded_bytes: u64,
+    ) -> Result<EvictReport> {
+        if min_encoded_bytes == 0 {
+            return Ok(EvictReport::default());
+        }
+        let mut total_report = EvictReport::default();
+        while total_report.encoded_bytes < min_encoded_bytes {
+            let remaining_bytes = min_encoded_bytes.saturating_sub(total_report.encoded_bytes);
+            let (sequences, payload_bytes, encoded_bytes) = {
+                let published = self
+                    .published
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(stream) = published.streams.get(&stream_id) else {
+                    break;
+                };
+                let mut sequences = Vec::new();
+                let mut payload_bytes = 0_u64;
+                let mut encoded_bytes = 0_u64;
+                for (&sequence, &pointer) in
+                    stream.pending.iter().take(self.config.max_release_records)
+                {
+                    let segment = published.segments.get(&pointer.segment_id).ok_or_else(|| {
+                        Error::corruption(
+                            &self.segments_directory,
+                            0,
+                            "pending index points to missing segment",
+                        )
+                    })?;
+                    let record =
+                        segment
+                            .records
+                            .get(pointer.ordinal)
+                            .copied()
+                            .ok_or_else(|| {
+                                Error::corruption(
+                                    &segment.path,
+                                    0,
+                                    "pending index points outside segment records",
+                                )
+                            })?;
+                    let record_encoded = record.encoded_bytes(&segment.path)?;
+                    sequences.push(sequence);
+                    payload_bytes = payload_bytes.saturating_add(record.payload_len);
+                    encoded_bytes = encoded_bytes.saturating_add(record_encoded);
+                    if encoded_bytes >= remaining_bytes {
+                        break;
+                    }
+                }
+                (sequences, payload_bytes, encoded_bytes)
+            };
+            if sequences.is_empty() {
+                break;
+            }
+            let ranges = coalesce_sequences(&sequences);
+            self.append_manifest_group(
+                &[ManifestBody::Release(ReleaseBody { stream_id, ranges })],
+                DurabilityOutcome::Unknown,
+            )?;
+            #[cfg(test)]
+            crate::test_crash::hit("evict.after_manifest_sync");
+            let evicted_records = u64::try_from(sequences.len()).unwrap_or(u64::MAX);
+            self.maintenance.evicted_records = self
+                .maintenance
+                .evicted_records
+                .saturating_add(evicted_records);
+            self.maintenance.evicted_payload_bytes = self
+                .maintenance
+                .evicted_payload_bytes
+                .saturating_add(payload_bytes);
+            self.apply_pending_removals(&[(stream_id, sequences)], true);
+            self.maybe_compact_manifest()?;
+            total_report.records = total_report.records.saturating_add(evicted_records);
+            total_report.payload_bytes = total_report.payload_bytes.saturating_add(payload_bytes);
+            total_report.encoded_bytes = total_report.encoded_bytes.saturating_add(encoded_bytes);
+        }
+        if total_report.records > 0 {
+            self.sync_published_stats()?;
+        }
+        Ok(total_report)
     }
 
     fn validate_release(&self, unit: &ReleaseUnit) -> Result<()> {
@@ -994,44 +1375,218 @@ impl Storage {
         Ok(())
     }
 
-    fn mark_record_released(&mut self, stream_id: StreamId, sequence: u64) {
-        let pointer = self
-            .streams
-            .get_mut(&stream_id)
-            .and_then(|stream| stream.pending.remove(&sequence));
-        let Some(pointer) = pointer else {
-            return;
+    fn apply_pending_removals(
+        &mut self,
+        applications: &[(StreamId, Vec<u64>)],
+        count_as_eviction: bool,
+    ) {
+        let mut published = self
+            .published
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (stream_id, sequences) in applications {
+            for &sequence in sequences {
+                let pointer = published
+                    .streams
+                    .get_mut(stream_id)
+                    .and_then(|stream| stream.pending.remove(&sequence));
+                let Some(pointer) = pointer else {
+                    continue;
+                };
+                let payload_len =
+                    published.segments[&pointer.segment_id].records[pointer.ordinal].payload_len;
+                let segment = self
+                    .segments
+                    .get_mut(&pointer.segment_id)
+                    .expect("pending segment exists");
+                segment.released[pointer.ordinal] = true;
+                let became_reclaimable =
+                    segment.footer.is_some() && segment.unreleased_records == 1;
+                segment.unreleased_records = segment
+                    .unreleased_records
+                    .checked_sub(1)
+                    .expect("pending segment release accounting is exact");
+                let reclaimable_bytes = became_reclaimable.then_some(segment.file_len);
+                let pub_stream = published.streams.get_mut(stream_id).expect("stream exists");
+                pub_stream.pending_payload_bytes = pub_stream
+                    .pending_payload_bytes
+                    .checked_sub(payload_len)
+                    .expect("pending payload accounting is exact");
+                if count_as_eviction {
+                    pub_stream.evicted_records = pub_stream.evicted_records.saturating_add(1);
+                    pub_stream.evicted_payload_bytes =
+                        pub_stream.evicted_payload_bytes.saturating_add(payload_len);
+                }
+                self.pending_records = self
+                    .pending_records
+                    .checked_sub(1)
+                    .expect("root pending record accounting is exact");
+                self.pending_payload_bytes = self
+                    .pending_payload_bytes
+                    .checked_sub(payload_len)
+                    .expect("root pending payload accounting is exact");
+                if let Some(bytes) = reclaimable_bytes {
+                    self.reclaimable_segments = self.reclaimable_segments.saturating_add(1);
+                    self.reclaimable_bytes = self.reclaimable_bytes.saturating_add(bytes);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn evict_oldest_segment(&mut self) -> Result<bool> {
+        let Some(&segment_id) = self.segments.keys().next() else {
+            return Ok(false);
         };
+        let mut frames = Vec::with_capacity(2);
+        let sealing_active = self.active_segment == Some(segment_id);
+        if sealing_active {
+            let previous_segment_bytes = self.segments[&segment_id].file_len;
+            let footer = self
+                .segments
+                .get_mut(&segment_id)
+                .expect("active segment exists")
+                .seal_data()?;
+            self.replace_actual_file_bytes(previous_segment_bytes, footer.segment_bytes)?;
+            self.active_segment = None;
+            self.maintenance.eviction_rollovers =
+                self.maintenance.eviction_rollovers.saturating_add(1);
+            frames.push(ManifestBody::SegmentSealed(SegmentSealedBody {
+                segment_id,
+                segment_bytes: footer.segment_bytes,
+                epoch_count: footer.epoch_count,
+                segment_digest: footer.segment_digest,
+            }));
+        }
+        let persisted_highwaters = self
+            .streams
+            .iter()
+            .filter_map(|(stream_id, stream)| {
+                stream
+                    .persisted_highwater
+                    .map(|sequence| (*stream_id, sequence))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let removal = self.removal_body(segment_id, &persisted_highwaters);
+        let advancing_highwaters = removal.highwaters.clone();
+        frames.push(ManifestBody::SegmentRemoved(removal));
+        self.append_manifest_group(&frames, DurabilityOutcome::Unknown)?;
+        #[cfg(test)]
+        crate::test_crash::hit("evict_segment.after_manifest_sync");
+        for highwater in &advancing_highwaters {
+            self.streams
+                .get_mut(&highwater.stream_id)
+                .expect("evicted segment stream exists")
+                .persisted_highwater = Some(highwater.sequence);
+        }
+
         let segment = self
             .segments
-            .get_mut(&pointer.segment_id)
-            .expect("pending segment exists");
-        let record = &mut segment.records[pointer.ordinal];
-        record.released = true;
-        let payload_len = record.payload_len;
-        let became_reclaimable = segment.footer.is_some() && segment.unreleased_records == 1;
-        segment.unreleased_records = segment
-            .unreleased_records
-            .checked_sub(1)
-            .expect("pending segment release accounting is exact");
-        let reclaimable_bytes = became_reclaimable.then_some(segment.file_len);
-        let stream = self.streams.get_mut(&stream_id).expect("stream exists");
-        stream.pending_payload_bytes = stream
-            .pending_payload_bytes
-            .checked_sub(payload_len)
-            .expect("pending payload accounting is exact");
-        self.pending_records = self
-            .pending_records
-            .checked_sub(1)
-            .expect("root pending record accounting is exact");
-        self.pending_payload_bytes = self
-            .pending_payload_bytes
-            .checked_sub(payload_len)
-            .expect("root pending payload accounting is exact");
-        if let Some(bytes) = reclaimable_bytes {
-            self.reclaimable_segments = self.reclaimable_segments.saturating_add(1);
-            self.reclaimable_bytes = self.reclaimable_bytes.saturating_add(bytes);
+            .remove(&segment_id)
+            .expect("evicted segment exists");
+        if !sealing_active && segment.footer.is_some() && segment.unreleased_records == 0 {
+            self.reclaimable_segments = self
+                .reclaimable_segments
+                .checked_sub(1)
+                .expect("reclaimable segment accounting is exact");
+            self.reclaimable_bytes = self
+                .reclaimable_bytes
+                .checked_sub(segment.file_len)
+                .expect("reclaimable byte accounting is exact");
         }
+        let bytes = segment.file_len;
+        let path = segment.path.clone();
+        let released = segment.released.clone();
+        drop(segment);
+
+        #[cfg(test)]
+        crate::test_crash::inject_io("evict_segment.delete").map_err(|error| {
+            Error::io(
+                "delete evicted segment",
+                &path,
+                DurabilityOutcome::Unknown,
+                error,
+            )
+        })?;
+        fs::remove_file(&path).map_err(|error| {
+            Error::io(
+                "delete evicted segment",
+                &path,
+                DurabilityOutcome::Unknown,
+                error,
+            )
+        })?;
+        #[cfg(test)]
+        crate::test_crash::hit("evict_segment.after_delete");
+        #[cfg(test)]
+        crate::test_crash::inject_io("evict_segment.directory_sync").map_err(|error| {
+            Error::io(
+                "sync segment directory",
+                &self.segments_directory,
+                DurabilityOutcome::Unknown,
+                error,
+            )
+        })?;
+        sync_directory(&self.segments_directory, DurabilityOutcome::Unknown)?;
+        #[cfg(test)]
+        crate::test_crash::hit("evict_segment.after_directory_sync");
+        self.subtract_actual_file_bytes(bytes)?;
+
+        {
+            let mut published = self
+                .published
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let readable = published
+                .segments
+                .remove(&segment_id)
+                .expect("evicted readable segment exists");
+            let mut evicted_records = 0_u64;
+            let mut evicted_payload_bytes = 0_u64;
+            for (ordinal, record) in readable.records.iter().enumerate() {
+                if released[ordinal] {
+                    continue;
+                }
+                if let Some(pub_stream) = published.streams.get_mut(&record.stream_id) {
+                    if pub_stream.pending.remove(&record.sequence).is_some() {
+                        pub_stream.pending_payload_bytes = pub_stream
+                            .pending_payload_bytes
+                            .checked_sub(record.payload_len)
+                            .expect("pending payload accounting is exact");
+                        pub_stream.evicted_records = pub_stream.evicted_records.saturating_add(1);
+                        pub_stream.evicted_payload_bytes = pub_stream
+                            .evicted_payload_bytes
+                            .saturating_add(record.payload_len);
+                    }
+                }
+                self.pending_records = self
+                    .pending_records
+                    .checked_sub(1)
+                    .expect("root pending record accounting is exact");
+                self.pending_payload_bytes = self
+                    .pending_payload_bytes
+                    .checked_sub(record.payload_len)
+                    .expect("root pending payload accounting is exact");
+                evicted_records = evicted_records.saturating_add(1);
+                evicted_payload_bytes = evicted_payload_bytes.saturating_add(record.payload_len);
+            }
+            self.maintenance.evicted_segments = self.maintenance.evicted_segments.saturating_add(1);
+            self.maintenance.evicted_records = self
+                .maintenance
+                .evicted_records
+                .saturating_add(evicted_records);
+            self.maintenance.evicted_payload_bytes = self
+                .maintenance
+                .evicted_payload_bytes
+                .saturating_add(evicted_payload_bytes);
+        }
+
+        if self.segments.is_empty() {
+            self.compact_manifest()?;
+        } else {
+            self.maybe_compact_manifest()?;
+        }
+        self.sync_published_stats()?;
+        Ok(true)
     }
 
     pub(crate) fn reclaim(&mut self, kind: ReclaimKind) -> Result<ReclaimReport> {
@@ -1072,6 +1627,7 @@ impl Storage {
                     self.maintenance.explicit_reclaim_passes.saturating_add(1);
             }
         }
+        self.sync_published_stats()?;
         Ok(report)
     }
 
@@ -1178,6 +1734,16 @@ impl Storage {
             .maintenance
             .reclaimed_bytes
             .saturating_add(report.bytes);
+        {
+            let mut published = self
+                .published
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for segment_id in eligible {
+                published.segments.remove(segment_id);
+            }
+        }
+        self.sync_published_stats()?;
         Ok(report)
     }
 
@@ -1186,16 +1752,10 @@ impl Storage {
         segment_id: u64,
         persisted_highwaters: &BTreeMap<StreamId, u64>,
     ) -> SegmentRemovedBody {
-        let mut maxima = BTreeMap::new();
-        for record in &self.segments[&segment_id].records {
-            maxima
-                .entry(record.stream_id)
-                .and_modify(|sequence: &mut u64| *sequence = (*sequence).max(record.sequence))
-                .or_insert(record.sequence);
-        }
-        let highwaters = maxima
-            .into_iter()
-            .filter_map(|(stream_id, sequence)| {
+        let highwaters = self.segments[&segment_id]
+            .stream_max_sequences
+            .iter()
+            .filter_map(|(&stream_id, &sequence)| {
                 persisted_highwaters
                     .get(&stream_id)
                     .copied()
@@ -1216,6 +1776,7 @@ impl Storage {
         if self.active_segment.is_some() && self.active_expired()? {
             self.seal_active(SealReason::Age)?;
             self.maybe_compact_manifest()?;
+            self.sync_published_stats()?;
             return Ok(true);
         }
         Ok(false)
@@ -1286,20 +1847,15 @@ impl Storage {
             .segments
             .iter()
             .map(|(segment_id, segment)| {
-                let flags = segment
-                    .records
-                    .iter()
-                    .map(|record| record.released)
-                    .collect::<Vec<_>>();
                 (
                     *segment_id,
                     CheckpointSegment {
                         lifecycle: segment
                             .footer
                             .map_or(SegmentLifecycle::Active, SegmentLifecycle::Sealed),
-                        record_count: u64::try_from(segment.records.len())
+                        record_count: u64::try_from(segment.record_count())
                             .expect("segment record count fits u64"),
-                        releases: ReleaseEncoding::from_flags(&flags),
+                        releases: ReleaseEncoding::from_flags(&segment.released),
                     },
                 )
             })
@@ -1349,21 +1905,23 @@ impl Storage {
                 .is_some_and(|segment_id| self.segments[&segment_id].unreleased_records == 0)
     }
 
+    #[cfg(test)]
     pub(crate) fn known_streams(&self) -> Vec<StreamId> {
-        self.streams
-            .iter()
-            .filter_map(|(stream_id, state)| state.highwater.map(|_| *stream_id))
-            .collect()
+        self.published
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .known_streams
+            .clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn stream_stats(&self, stream_id: StreamId) -> StreamStats {
-        self.streams
+        self.published
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .streams
             .get(&stream_id)
-            .map_or_else(StreamStats::default, |stream| StreamStats {
-                durable_known: stream.highwater.is_some(),
-                pending_records: u64::try_from(stream.pending.len()).unwrap_or(u64::MAX),
-                pending_payload_bytes: stream.pending_payload_bytes,
-            })
+            .map_or_else(StreamStats::default, PublishedStreamState::stats)
     }
 
     pub(crate) fn storage_stats(&self) -> Result<StorageStats> {
@@ -1398,14 +1956,17 @@ impl Storage {
         })
     }
 
+    #[cfg(test)]
     pub(crate) const fn commit_stats(&self) -> CommitStats {
         self.commits
     }
 
+    #[cfg(test)]
     pub(crate) const fn maintenance_stats(&self) -> MaintenanceStats {
         self.maintenance
     }
 
+    #[cfg(test)]
     pub(crate) const fn recovery_stats(&self) -> RecoveryStats {
         self.recovery
     }
@@ -1558,7 +2119,7 @@ impl Storage {
             let added = u64::from(target_existing == Some(*segment_id))
                 .checked_mul(total_records)
                 .ok_or_else(|| Error::invalid_config("record count overflow"))?;
-            let records = u64::try_from(segment.records.len())
+            let records = u64::try_from(segment.record_count())
                 .map_err(|_| Error::invalid_config("record count does not fit u64"))?
                 .checked_add(added)
                 .ok_or_else(|| Error::invalid_config("record count overflow"))?;
@@ -1667,7 +2228,7 @@ impl Storage {
             .ok_or_else(|| Error::invalid_config("checkpoint reserve overflow"))?;
         let mut largest_segment_streams = 0_u64;
         for segment in self.segments.values() {
-            let records = u64::try_from(segment.records.len())
+            let records = u64::try_from(segment.record_count())
                 .map_err(|_| Error::invalid_config("record count does not fit u64"))?;
             let bitmap_bytes = records
                 .div_ceil(64)
@@ -1714,7 +2275,10 @@ impl Storage {
         let removal_group = removal_frame
             .checked_mul(removal_frames)
             .ok_or_else(|| Error::invalid_config("removal group reserve overflow"))?;
-        Ok(release_frame.max(80).max(removal_group))
+        let seal_and_removal = 80_u64
+            .checked_add(removal_group)
+            .ok_or_else(|| Error::invalid_config("seal and removal reserve overflow"))?;
+        Ok(release_frame.max(seal_and_removal))
     }
 
     fn append_manifest_group(
@@ -2424,9 +2988,10 @@ mod tests {
             }])
             .unwrap();
         let segment_id = storage.active_segment.unwrap();
-        let segment = &storage.segments[&segment_id];
-        let payload_offset = segment.records[2].payload_offset;
-        let path = segment.path.clone();
+        let path = storage.segments[&segment_id].path.clone();
+        let payload_offset = storage.published.read().unwrap().segments[&segment_id].records[2]
+            .payload_offset(&path)
+            .unwrap();
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -2978,7 +3543,7 @@ mod tests {
         assert_eq!(storage.segments.len(), 2);
         assert!(storage.segments[&0].footer.is_some());
         assert_eq!(storage.segments[&1].epochs.len(), 2);
-        assert_eq!(storage.segments[&1].records.len(), 2);
+        assert_eq!(storage.segments[&1].record_count(), 2);
         assert_eq!(storage.active_segment, Some(1));
         assert_eq!(ids[0][0].sequence(), 1);
         assert_eq!(ids[1][0].sequence(), 0);
@@ -3000,7 +3565,7 @@ mod tests {
                 vec![Record::new(Bytes::from_static(b"record"))],
             )
             .unwrap();
-            let (segment, _) = Segment::create(
+            let (segment, _, _) = Segment::create(
                 &segments,
                 root.root_id,
                 segment_id,
@@ -3074,7 +3639,7 @@ mod tests {
             PreparedEpoch::new(stream_id, 2, vec![Record::new(Bytes::from_static(b"gap"))])
                 .unwrap(),
         ];
-        let (segment, _) = Segment::create(
+        let (segment, _, _) = Segment::create(
             &directory.path().join(files::SEGMENTS_DIRECTORY),
             root.root_id,
             0,

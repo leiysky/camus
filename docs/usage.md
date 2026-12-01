@@ -20,11 +20,13 @@ and format details are in [architecture.md](architecture.md) and
 
 | Goal | API |
 | --- | --- |
-| Open or recover a root | `Log::open(config).await` |
+| Open or recover a root | `Log::open(config).await` / `Config::spool(...)` |
 | Construct a logical handle | `log.stream(StreamId)` |
 | Append one durability epoch | `stream.append` / `stream.append_batch` |
-| Wait for pending work and read it | `stream.read(ReadLimits).await` |
+| Wait for pending work and read it | `stream.read` / `stream.read_after` |
+| Poll pending work without waiting | `stream.try_read` / `stream.try_read_after` |
 | Durably remove an exact subset | `stream.release(ids).await` |
+| Shed oldest stream backlog by size | `stream.evict_oldest(min_encoded_bytes).await` |
 | Await one maintenance pass | `log.reclaim().await` |
 | Observe current in-memory state | `stats`, `health`, `known_streams`, `id` |
 | Await a root lifecycle transition | `log.watch_health().changed().await` |
@@ -35,20 +37,14 @@ observations are synchronous and never hide disk I/O.
 
 ## Open a root
 
-Capacity is deliberately explicit. Other execution bounds have defaults.
+Capacity is deliberately explicit. Other execution bounds have defaults, or
+can be scaled proportionally to a bounded spool budget with `Config::spool`.
 
 ```rust,no_run
-use camus::{Capacity, Config, FullPolicy, Log};
+use camus::{Config, FullPolicy, Log};
 
 async fn open(root: &std::path::Path) -> camus::Result<Log> {
-    Log::open(Config::new(
-        root,
-        Capacity::Bounded {
-            total_bytes: 4 * 1024 * 1024 * 1024,
-            when_full: FullPolicy::Block,
-        },
-    ))
-    .await
+    Log::open(Config::spool(root, 512 * 1024 * 1024, FullPolicy::Block)).await
 }
 ```
 
@@ -92,11 +88,13 @@ offsets, or other physical placement.
 `Record` owns immutable `Bytes`. Moving it into the reactor does not deep-copy
 metadata or payload. Metadata and payload remain uninterpreted by Camus.
 
-## Wait and read
+## Wait, pipeline, and poll reads
 
 `Stream::read` is the readiness API. It waits when the stream has no pending
 records and returns a non-empty owned snapshot after verifying every selected
-metadata and payload checksum.
+metadata and payload checksum. Reads execute concurrently outside the write
+reactor so they do not wait behind write `sync_data` or break append group
+commits.
 
 ```rust,no_run
 use camus::{ReadLimits, Stream};
@@ -112,11 +110,18 @@ async fn next_batch(stream: &Stream) -> camus::Result<()> {
 }
 ```
 
+When an application pipelines multiple in-flight batches over a network link
+before earlier batches have been acknowledged and released, pass the last seen
+`RecordId` to `Stream::read_after(Some(cursor), limits)` to wait for and read
+only records strictly newer than `cursor`. Use `Stream::try_read` and
+`Stream::try_read_after` to inspect currently pending records without waiting
+(`Ok(None)` when empty).
+
 The record-count limit and sum of payload bytes are hard bounds. Metadata is
 returned but does not count toward `max_bytes`. Camus chooses the longest
-fitting prefix of currently pending stream order. If the earliest pending
-record alone is too large, `ReadLimitTooSmall` reports its ID and required
-payload size.
+fitting prefix of currently pending stream order after any optional cursor. If
+the earliest eligible record alone is too large, `ReadLimitTooSmall` reports
+its ID and required payload size.
 
 A read observes shared pending state; it does not claim, reserve, or remove a
 record. Multiple handles can receive the same snapshot. One handle's durable
@@ -145,21 +150,26 @@ released or reclaimed are successful no-ops. IDs from another root or stream,
 and well-scoped IDs beyond the durable stream high-water, are typed errors.
 
 The configured `max_release_records` is a hard request bound. Camus never
-silently splits a larger request because doing so would weaken its atomic
-meaning.
+silently splits a larger `release` request because doing so would weaken its
+atomic meaning. When an application instead wants to shed oldest backlog on a
+single stream by byte budget without reading payloads from disk, call
+`Stream::evict_oldest(min_encoded_bytes)`.
 
 ## Capacity behavior
 
 Capacity covers the complete root, not individual streams. It charges exact
 encoded format bytes and keeps dynamic maintenance headroom for checkpoint
-rewrite, the largest next manifest frame, and an active segment footer.
+rewrite, the largest next manifest group, and an active segment footer.
 
 - `Capacity::Unbounded` applies no Camus byte budget.
 - `FullPolicy::RejectNew` returns `RejectedCapacity` before mutating storage.
 - `FullPolicy::Block` waits asynchronously outside the command queue so reads,
   releases, and maintenance can make progress.
-- A request that cannot fit even after all reclaimable bytes disappear returns
-  `ExceedsCapacity` under either policy.
+- `FullPolicy::DropOldest` evicts the oldest physical segment(s) without
+  reading payloads so bounded ring spools keep admitting newer writes.
+- A request that cannot fit even after all segments are reclaimed or evicted
+  returns `ExceedsCapacity` under every bounded policy without dropping
+  existing pending data.
 
 Camus does not inspect filesystem free space. Device-full, quota, and ordinary
 I/O failures after admission have uncertain durable outcomes and poison the

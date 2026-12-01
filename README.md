@@ -16,14 +16,19 @@ coordination, retries, and downstream idempotency.
 ## Why Camus
 
 - **Small lifecycle:** `append -> read -> release -> reclaim`.
-- **Waitable reads:** `Stream::read` waits asynchronously for work and returns
-  a non-empty, owned, bounded snapshot; no callback or polling loop is needed.
+- **Concurrent, pipelineable reads:** `Stream::read` and `Stream::read_after`
+  wait asynchronously for work while `Stream::try_read` and
+  `Stream::try_read_after` poll without waiting; reads execute positional I/O
+  concurrently outside the write reactor so they never block behind `sync_data`
+  or split group commits.
 - **Logical multi-stream:** lightweight stream handles share efficient
   root-wide physical storage without exposing physical locations.
 - **Definitive success:** a successful append or release has crossed its
   required durability barrier; group commit amortizes that barrier under load.
 - **Explicit pressure:** capacity is unbounded or globally bounded with
-  `Block` or `RejectNew`; Camus never silently evicts pending data.
+  `Block`, `RejectNew`, or `DropOldest` (with `Config::spool` for proportional
+  spool sizing and `Stream::evict_oldest` for explicit stream-level eviction);
+  Camus never evicts pending data unless explicitly configured or requested.
 - **Application-neutral bytes:** metadata and payload remain opaque immutable
   bytes with no schema, routing, or serialization policy.
 
@@ -105,8 +110,9 @@ Runnable versions of the lifecycle and its common variations are in
 | `Log` | One exclusively owned storage root and its async reactor |
 | `Stream` | A cheap, cloneable handle to a caller-selected logical namespace |
 | `Record` | Opaque metadata and payload owned as immutable `Bytes` |
-| `RecordId` | A stable opaque 32-byte storage identity used for exact release |
+| `RecordId` | A stable opaque 32-byte storage identity used for exact release and optional stateless cursor reads |
 | `PendingSnapshot` | A non-empty owned observation of currently pending records |
+| `EvictReport` | Summary of records and bytes durably evicted by `Stream::evict_oldest` |
 
 A root may contain any number of streams. Every `u64` is a valid `StreamId`;
 there is no reserved default stream. Streams are independent logical
@@ -115,8 +121,9 @@ subscriptions, claims, or I/O lanes.
 
 `Log`, `Stream`, and their clones are thread-safe clients of the same root
 reactor. A stream handle keeps the root alive, so applications may retain only
-the handles they need after setup. `RecordId` is for Camus identity and
-release, not physical addressing, ordering, or application deduplication.
+the handles they need after setup. `RecordId` is for Camus identity, exact
+release, and optional stateless `read_after` positioning — not physical
+addressing, persistent consumer state, or application deduplication.
 
 ### Append and ordering
 
@@ -129,13 +136,18 @@ across batches on the same stream. Camus exposes no cross-stream ordering.
 Consecutive append or release units may share one durability barrier, but
 group commit never merges their individual recovery outcomes.
 
-### Wait, read, and release
+### Wait, read, release, and evict
 
 `Stream::read` is both the readiness and read API. It waits outside reactor
 admission while a stream is empty, then returns a non-empty snapshot bounded
-by record count and total payload bytes. It selects the longest fitting prefix
-of pending stream order and verifies metadata and payload checksums before
-returning it.
+by record count and total payload bytes. `Stream::read_after(after, limits)`
+applies the same semantics strictly after a caller-supplied `RecordId` cursor
+so callers can pipeline consecutive batches before earlier batches are
+released, while `Stream::try_read` and `Stream::try_read_after` return
+`Ok(None)` immediately when no matching records are currently pending. Reads
+prepare an index plan from published in-memory state and execute positional
+reads concurrently against immutable committed byte ranges, verifying metadata
+and payload checksums before returning.
 
 Reading observes shared pending state; it does not claim or remove records.
 Multiple handles may see the same records, and they are not independent
@@ -146,21 +158,28 @@ delivery, or exclusive workers coordinate them above Camus.
 `Stream::release` durably removes an exact set of record IDs. Duplicate IDs and
 already released or reclaimed IDs are successful no-ops. A release succeeds
 only after its manifest record crosses a durability barrier. Always make the
-external effect durable before releasing its record.
+external effect durable before releasing its record. When a caller explicitly
+wants to shed oldest backlog on one stream without reading payloads from disk,
+`Stream::evict_oldest` durably marks oldest pending records released until a
+target byte budget is met.
 
 ### Capacity and reclamation
 
-Capacity is configured once for the whole root:
+Capacity is configured once for the whole root (via `Config::new` or
+`Config::spool` for proportional bounded spool defaults):
 
 - `Capacity::Unbounded` imposes no Camus byte budget.
 - `FullPolicy::Block` waits asynchronously for capacity while reads, releases,
   and maintenance continue to make progress.
 - `FullPolicy::RejectNew` returns a typed admission error so the application
   can retry or spill elsewhere.
+- `FullPolicy::DropOldest` evicts the oldest physical segment(s) without
+  reading payloads so bounded ring spools can keep admitting newer writes.
 
-Neither bounded policy evicts existing records. Camus capacity accounts for
-its exact encoded files and maintenance headroom; it is not a substitute for
-filesystem free-space or quota monitoring.
+`Block` and `RejectNew` never evict existing records; `DropOldest` evicts whole
+oldest segments only when configured. Camus capacity accounts for its exact
+encoded files and maintenance headroom; it is not a substitute for filesystem
+free-space or quota monitoring.
 
 All streams share one physical segment sequence. Segment size is a hard bound,
 while optional age rollover is a soft reactor deadline. Reclamation runs
@@ -171,9 +190,11 @@ temporarily pin released bytes belonging to another stream.
 
 ### Runtime, cancellation, and failure
 
-Camus runs one async reactor per open root and at most one finite storage job
-per root. By default it lazily creates one process-wide private Tokio runtime.
-Applications that need executor isolation can provide an `Arc<dyn Runtime>`.
+Camus runs one async reactor per open root for serialized mutating and
+maintenance storage jobs, while reads execute concurrently against committed
+segment ranges. By default it lazily creates one process-wide private Tokio
+runtime. Applications that need executor isolation can provide an
+`Arc<dyn Runtime>`.
 
 Cancellation before admission is side-effect-free. After admission, dropping
 an append or release Future abandons only its result; recovery may still find

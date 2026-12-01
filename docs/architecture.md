@@ -48,8 +48,9 @@ admission.
 Public `RecordId` is the opaque fixed-width identity
 `{ RootId, StreamId, Sequence }`. It survives recovery and physical
 reclamation and is never reused in the root. The sequence component defines
-logical record order internally, but the token does not expose ordering,
-physical addressing, or a consumer cursor.
+logical record order internally and supports optional stateless `read_after` /
+`try_read_after` positioning, while the token never exposes physical addressing
+or persistent consumer state.
 
 A stream's inclusive sequence high-water remains durable for the lifetime of
 the root. It can be derived from extant complete epochs, a checkpoint, or a
@@ -88,9 +89,13 @@ cheap, cloneable, thread-safe clients of that reactor. The reactor owns:
 - root shutdown.
 
 Filesystem calls execute as finite jobs through the runtime's blocking-work
-facility. At most one such storage job executes for a root at a time. The
-reactor itself never occupies a blocking worker as a permanent loop. Separate
-roots may execute storage jobs concurrently.
+facility. Mutating and maintenance storage jobs execute at most one at a time
+for a root, owned by the reactor. Read operations (`read`, `read_after`,
+`try_read`, `try_read_after`) inspect the published in-memory pending index
+under a brief read lock and execute positional reads (`pread`) concurrently
+through shared file handles against immutable committed segment byte ranges.
+The reactor itself never occupies a blocking worker as a permanent loop, and
+separate roots execute storage jobs independently.
 
 `Log::stream`, `Stream::id`, `known_streams`, root health, and root or stream
 statistics read only reactor-maintained memory and are synchronous. They never
@@ -129,8 +134,11 @@ queue head:
 - one release call's newly pending subset is one release unit;
 - append epochs group only with append epochs;
 - release units group only with release units; and
-- a read, a different command kind, or either configured group limit ends the
-  group.
+- a different command kind (`EvictOldest`, `Reclaim`, or `Append` vs
+  `Release`) or either configured group limit ends the group.
+
+Reads execute outside the reactor command queue, so concurrent reads never
+wait behind write `sync_data` or split queued append/release commit groups.
 
 Group selection never scans past an intervening command. It adds no deliberate
 linger interval: an idle reactor starts the queue head immediately, while
@@ -276,33 +284,44 @@ returns. The reverse state is corruption: if authoritative manifest state says
 sealed but the footer is missing, malformed, or inconsistent, recovery fails
 closed.
 
-## Waiting reads
+## Concurrent reads and stateless cursors
 
-`Stream::read(limits)` is both readiness wait and bounded data read. Camus has
-no separate record-readiness callback, subscription, `wait_for`, claim, or
-cursor API.
+`Stream::read(limits)` and `Stream::read_after(after, limits)` combine
+readiness waiting with bounded data reads, while `Stream::try_read(limits)` and
+`Stream::try_read_after(after, limits)` perform the same bounded read without
+waiting (returning `Ok(None)` when no eligible record is currently pending).
+Camus maintains no persistent consumer cursor, claim, or subscription state:
+when `after: Some(cursor)` is supplied, the caller owns that token in memory.
 
-If the stream has no pending record, the Future waits outside command
-admission. Once work is visible it admits one read command. A concurrent
-release may remove that work before execution; in that case the operation
-returns to waiting instead of producing an empty snapshot.
+Cursor tokens are validated against the root and stream (`RecordIdScopeMismatch`
+on mismatch) and against the stream's durable sequence high-water
+(`UnknownRecordId` if `cursor.sequence > highwater`). Because stream
+high-waters survive segment reclamation and eviction, a cursor remains valid
+even after the record it named has been released and physically deleted.
 
-A read selects the longest fitting prefix of the stream's logical pending
-sequence subject to hard `max_records` and payload `max_bytes` limits. Released
-gaps are skipped. Camus does not skip the earliest pending record merely to fit
-smaller later records. If that first record alone exceeds the byte limit, the
-operation returns its ID, required bytes, and configured bytes in a typed
-non-poisoning error.
+For waiting calls (`read` and `read_after`), if no pending record exists after
+the cursor bound, the Future waits outside reactor admission until a state
+change publishes eligible work. If a concurrent release or eviction removes
+that work before preparation, `read` / `read_after` return to waiting rather
+than returning an empty snapshot.
 
-The storage job resolves internal physical locations and coalesces bounded runs
-of exactly adjacent selected record frames into one positional file read
-without changing logical result order. Released gaps, epoch boundaries,
-segment boundaries, and the internal coalescing bound end a span; one record
-larger than that bound is still read whole. Returned metadata and payload are
-zero-copy slices of the bounded span, and empty bodies do not retain its
-backing allocation. Before returning, Camus independently validates every
-descriptor plus the metadata and payload checksum of every selected record.
-Any mismatch fails the entire operation without a partial snapshot and poisons
+Preparation acquires a brief read lock on `PublishedState`, selects the longest
+fitting prefix of the stream's pending sequence (strictly greater than
+`after`, if given) subject to hard `max_records` and payload `max_bytes`
+limits, and clones `Arc<File>` handles plus coalesced byte spans into a
+`ReadPlan`. Released gaps are skipped. Camus does not skip the earliest
+eligible pending record merely to fit smaller later records; if that first
+record alone exceeds `max_bytes`, preparation returns `ReadLimitTooSmall`
+without disk I/O.
+
+The blocking read job then executes positional file reads (`pread`) without
+holding any storage or index lock. Because segment bytes below committed
+offsets are never overwritten in place and segment files remain open via
+`Arc<File>` until the last reader finishes even if concurrently reclaimed or
+evicted, concurrent reads cannot observe torn bytes or ENOENT races. Returned
+metadata and payload are zero-copy slices of bounded coalesced spans, and
+Camus independently validates every descriptor plus metadata and payload
+checksums before returning; any mismatch fails the entire operation and poisons
 the root as authoritative corruption.
 
 The returned snapshot owns its records. It is observation only: it does not
@@ -342,11 +361,18 @@ covering manifest sync. Different release calls may share that sync without
 merging their all-or-none recovery units.
 
 This is Camus's at-least-once boundary: an append that reports success remains
-pending and recoverable until some release reports success. The application
-makes its downstream effect durable before release. A crash before release is
-durable exposes the record again. Camus does not guarantee that consumer code
-runs, that a particular handle sees a record, or that separate subscribers
-each receive a copy.
+pending and recoverable until some release (or explicit eviction) reports
+success. The application makes its downstream effect durable before release. A
+crash before release is durable exposes the record again. Camus does not
+guarantee that consumer code runs, that a particular handle sees a record, or
+that separate subscribers each receive a copy.
+
+When an application explicitly sheds oldest backlog on one stream via
+`Stream::evict_oldest(min_encoded_bytes)`, the reactor selects oldest pending
+sequences from in-memory descriptor lengths without reading record payloads
+from disk, appends `Release` manifest frames in `max_release_records`-bounded
+batches (compacting the manifest between batches when headroom requires), and
+updates both root maintenance and per-stream eviction counters.
 
 ## Manifest state and compaction
 
@@ -399,7 +425,12 @@ Capacity applies only to the complete root:
 Capacity::Unbounded
 Capacity::Bounded { total_bytes, when_full: FullPolicy::Block }
 Capacity::Bounded { total_bytes, when_full: FullPolicy::RejectNew }
+Capacity::Bounded { total_bytes, when_full: FullPolicy::DropOldest }
 ```
+
+`Config::spool(root, total_bytes, when_full)` derives proportional segment,
+epoch, release, and commit bounds from `total_bytes` so smaller bounded spools
+roll over across multiple segments without manual tuning.
 
 Camus has no per-stream capacity, quota, overflow policy, or fairness promise.
 Applications requiring tenant isolation use separate roots or impose their own
@@ -423,25 +454,33 @@ projected_file_bytes
 
 - `checkpoint_rewrite_reserve` is the complete next-checkpoint upper bound for
   the current topology using worst-case bitmap release state;
-- `largest_manifest_group_reserve` is the largest valid next bounded release
-  group, seal frame, or four-frame removal batch derived from configuration
-  and current segment contents; and
+- `largest_manifest_group_reserve` is `max(release_frame, 80 + removal_group)`,
+  covering the largest valid bounded release frame or a seal frame plus a
+  four-frame removal batch derived from configuration and current segment
+  contents; and
 - `active_segment_footer_reserve` is 48 bytes while an active segment exists.
 
 This maintenance headroom is inside `total_bytes`, changes with topology, and
-cannot be reduced by configuration. Under pressure, a manifest commit group
-may shrink to one frame. Durable release and removal frames may remain as a
-recoverable manifest suffix; they do not require an immediate checkpoint
-rewrite. The reactor compacts when the manifest log reaches 8 MiB or a
-completed mutation consumes reserved maintenance headroom. Removing the last
-physical segment also checkpoints durable stream high-waters so a later
-missing control peer cannot be mistaken for partial empty-root initialization.
+cannot be reduced below structural progress minimums. Under pressure, a
+manifest commit group may shrink to one frame. Durable release and removal
+frames may remain as a recoverable manifest suffix; they do not require an
+immediate checkpoint rewrite. The reactor compacts when the manifest log
+reaches 8 MiB or a completed mutation consumes reserved maintenance headroom.
+Removing the last physical segment also checkpoints durable stream high-waters
+so a later missing control peer cannot be mistaken for partial empty-root
+initialization.
 
 `Block` keeps an append outside the command queue until capacity is admissible.
 Release and reclamation remain able to free space. `RejectNew` returns a typed
-not-admitted result. An append that can never fit the root's usable capacity
-returns `ExceedsCapacity` immediately under either policy; it never waits
-forever. No policy silently drops, evicts, or reports success for new data.
+not-admitted result. `DropOldest` first drains any eligible automatic
+reclamation and beneficial manifest compaction, then evicts the oldest physical
+segment(s) without reading payloads — publishing `SegmentRemoved` (or an atomic
+`[SegmentSealed, SegmentRemoved]` pair when rolling over the sole active
+segment) before deleting each segment file — until the append fits. An append
+that can never fit the root's usable capacity returns `ExceedsCapacity`
+immediately under all three policies without waiting forever or evicting
+existing pending data. `Block` and `RejectNew` never drop or evict pending
+records.
 
 Open rejects a bounded configuration if current accounted files plus mandatory
 headroom already exceed `total_bytes`. Camus does not reserve filesystem free

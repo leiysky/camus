@@ -1,18 +1,19 @@
 use crate::config::{Capacity, Config, FullPolicy};
 use crate::error::{DurabilityOutcome, Error, Result};
 use crate::model::{
-    CommitStats, DurationStats, FailureInfo, MaintenanceStats, OperationCounters, OperationKind,
-    OperationStats, PendingSnapshot, PressureStats, ReadLimits, ReclaimReport, Record, RecordId,
-    RecoveryStats, RootHealth, RootId, RootState, RootStats, StorageJobStats, StorageStats,
-    StreamId, StreamStats, WaitStats,
+    DurationStats, EvictReport, FailureInfo, OperationCounters, OperationKind, OperationStats,
+    PendingSnapshot, PressureStats, ReadLimits, ReclaimReport, Record, RecordId, RootHealth,
+    RootId, RootState, RootStats, StorageJobStats, StreamId, StreamStats, WaitStats,
 };
 use crate::runtime::{default_runtime, run_blocking, run_blocking_guarded, Runtime, RuntimeFuture};
 use crate::storage::{
-    encoded_epoch_bytes, AppendUnit, CapacityCheck, ReclaimKind, ReleaseUnit, Storage,
+    encoded_epoch_bytes, AppendUnit, CapacityCheck, PublishedState, PublishedStreamState,
+    ReclaimKind, ReleaseUnit, Storage,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, Weak};
@@ -58,28 +59,14 @@ struct Limits {
     max_bounded_release_group_bytes: u64,
 }
 
-#[derive(Clone, Eq, PartialEq)]
-struct View {
-    storage: StorageStats,
-    commits: CommitStats,
-    maintenance: MaintenanceStats,
-    recovery: RecoveryStats,
-    known_streams: Vec<StreamId>,
-    streams: BTreeMap<StreamId, PublishedStream>,
-}
-
-#[derive(Clone, Eq, PartialEq)]
-struct PublishedStream {
-    stats: StreamStats,
-    highwater: u64,
-}
-
 struct Shared {
+    runtime: Arc<dyn Runtime>,
     sender: mpsc::Sender<Command>,
     shutdown: watch::Sender<bool>,
     events: watch::Sender<u64>,
     health: watch::Sender<RootHealth>,
-    view: RwLock<View>,
+    published: Arc<RwLock<PublishedState>>,
+    segments_directory: PathBuf,
     root_id: RootId,
     limits: Limits,
     lifecycle: AtomicU8,
@@ -129,6 +116,7 @@ struct AtomicOperationStats {
     append: AtomicOperationCounters,
     read: AtomicOperationCounters,
     release: AtomicOperationCounters,
+    evict: AtomicOperationCounters,
     reclaim: AtomicOperationCounters,
 }
 
@@ -137,6 +125,7 @@ struct AtomicStorageJobStats {
     append: AtomicDurationStats,
     read: AtomicDurationStats,
     release: AtomicDurationStats,
+    evict: AtomicDurationStats,
     reclaim: AtomicDurationStats,
     segment_rollover: AtomicDurationStats,
 }
@@ -146,6 +135,7 @@ enum StorageJobKind {
     Append,
     Read,
     Release,
+    Evict,
     Reclaim,
     SegmentRollover,
 }
@@ -194,18 +184,18 @@ enum Command {
         encoded_bytes: u64,
         reply: oneshot::Sender<AppendReply>,
     },
-    Read {
-        queued_at: Option<Instant>,
-        stream_id: StreamId,
-        limits: ReadLimits,
-        reply: oneshot::Sender<Result<Option<PendingSnapshot>>>,
-    },
     Release {
         queued_at: Option<Instant>,
         stream_id: StreamId,
         ids: Vec<RecordId>,
         encoded_bound: u64,
         reply: oneshot::Sender<Result<()>>,
+    },
+    EvictOldest {
+        queued_at: Option<Instant>,
+        stream_id: StreamId,
+        min_encoded_bytes: u64,
+        reply: oneshot::Sender<Result<EvictReport>>,
     },
     Reclaim {
         queued_at: Option<Instant>,
@@ -268,17 +258,20 @@ impl Log {
         let detailed_observability = config.detailed_observability;
         let storage = run_blocking(runtime.clone(), move || Storage::open(config)).await??;
         let root_id = storage.root_id();
-        let view = view_from_storage(&storage)?;
+        let published = storage.published();
+        let segments_directory = storage.segments_directory().to_path_buf();
         let (sender, receiver) = mpsc::channel(queue_capacity);
         let (shutdown, shutdown_receiver) = watch::channel(false);
         let (events, _) = watch::channel(0_u64);
         let (health, _) = watch::channel(RootHealth::default());
         let shared = Arc::new(Shared {
+            runtime: runtime.clone(),
             sender,
             shutdown,
             events,
             health,
-            view: RwLock::new(view),
+            published,
+            segments_directory,
             root_id,
             limits,
             lifecycle: AtomicU8::new(RUNNING),
@@ -337,7 +330,7 @@ impl Log {
     /// Returns a sorted in-memory snapshot of every durably known stream.
     #[must_use]
     pub fn known_streams(&self) -> Vec<StreamId> {
-        self.shared.read_view().known_streams.clone()
+        self.shared.read_published().known_streams.clone()
     }
 
     /// Returns a synchronous in-memory snapshot of root state.
@@ -452,11 +445,10 @@ impl Stream {
     #[must_use]
     pub fn stats(&self) -> StreamStats {
         self.shared
-            .read_view()
+            .read_published()
             .streams
             .get(&self.id)
-            .map(|stream| stream.stats.clone())
-            .unwrap_or_default()
+            .map_or_else(StreamStats::default, PublishedStreamState::stats)
     }
 
     /// Appends one opaque record as one independent durability epoch.
@@ -521,44 +513,29 @@ impl Stream {
 
     /// Waits for and returns a non-empty bounded snapshot of pending records.
     pub async fn read(&self, limits: ReadLimits) -> Result<PendingSnapshot> {
+        self.read_after(None, limits).await
+    }
+
+    /// Waits for and returns a non-empty bounded snapshot of pending records
+    /// strictly after `after`.
+    ///
+    /// Passing `None` starts at the earliest pending record in this stream,
+    /// matching [`Stream::read`]. Passing `Some(cursor)` advances past `cursor`
+    /// without stateful leases, allowing a caller to pipeline concurrent
+    /// downstream deliveries on a single stream and call [`Stream::release`] as
+    /// acknowledgments arrive out of order. `cursor` remains valid after it has
+    /// been released or its physical segment has been reclaimed.
+    pub async fn read_after(
+        &self,
+        after: Option<RecordId>,
+        limits: ReadLimits,
+    ) -> Result<PendingSnapshot> {
         let activity = OperationActivity::new(
             &self.shared.operations.read,
             self.shared.detailed_observability,
         );
-        let result = async {
-            if limits.max_records == 0 {
-                return Err(Error::InvalidReadLimits);
-            }
-            let mut events = self.shared.events.subscribe();
-            loop {
-                self.shared.ensure_running()?;
-                if self.stats().pending_records == 0 {
-                    self.shared
-                        .wait_for_change(&mut events, WaitKind::Readiness)
-                        .await?;
-                    continue;
-                }
-                let (reply, response) = oneshot::channel();
-                let permit = self.shared.reserve_running().await?;
-                permit.send(Command::Read {
-                    queued_at: self.shared.dispatch_timestamp(),
-                    stream_id: self.id,
-                    limits,
-                    reply,
-                });
-                match receive_response(&self.shared, response).await? {
-                    Some(snapshot) => break Ok(snapshot),
-                    None => {
-                        self.shared
-                            .wait_for_change(&mut events, WaitKind::Readiness)
-                            .await?;
-                    }
-                }
-            }
-        }
-        .await;
-        match result {
-            Ok(snapshot) => {
+        match self.execute_read(after, limits, true).await {
+            Ok(Some(snapshot)) => {
                 let payload_bytes = snapshot.iter().fold(0_u64, |total, record| {
                     total.saturating_add(u64::try_from(record.payload.len()).unwrap_or(u64::MAX))
                 });
@@ -567,6 +544,180 @@ impl Stream {
                     payload_bytes,
                 );
                 Ok(snapshot)
+            }
+            Ok(None) => unreachable!("waiting read always returns a non-empty snapshot"),
+            Err(error) => {
+                activity.fail();
+                Err(error)
+            }
+        }
+    }
+
+    /// Returns a bounded snapshot of currently pending records, or `Ok(None)`
+    /// immediately if this stream currently has no pending records.
+    pub async fn try_read(&self, limits: ReadLimits) -> Result<Option<PendingSnapshot>> {
+        self.try_read_after(None, limits).await
+    }
+
+    /// Returns a bounded snapshot of currently pending records strictly after
+    /// `after`, or `Ok(None)` immediately if none are currently pending.
+    pub async fn try_read_after(
+        &self,
+        after: Option<RecordId>,
+        limits: ReadLimits,
+    ) -> Result<Option<PendingSnapshot>> {
+        let activity = OperationActivity::new(
+            &self.shared.operations.read,
+            self.shared.detailed_observability,
+        );
+        match self.execute_read(after, limits, false).await {
+            Ok(Some(snapshot)) => {
+                let payload_bytes = snapshot.iter().fold(0_u64, |total, record| {
+                    total.saturating_add(u64::try_from(record.payload.len()).unwrap_or(u64::MAX))
+                });
+                activity.succeed(
+                    u64::try_from(snapshot.len()).unwrap_or(u64::MAX),
+                    payload_bytes,
+                );
+                Ok(Some(snapshot))
+            }
+            Ok(None) => {
+                activity.succeed(0, 0);
+                Ok(None)
+            }
+            Err(error) => {
+                activity.fail();
+                Err(error)
+            }
+        }
+    }
+
+    async fn execute_read(
+        &self,
+        after: Option<RecordId>,
+        limits: ReadLimits,
+        wait: bool,
+    ) -> Result<Option<PendingSnapshot>> {
+        if limits.max_records == 0 {
+            return Err(Error::InvalidReadLimits);
+        }
+        let mut events = self.shared.events.subscribe();
+        loop {
+            self.shared.ensure_running()?;
+            let _ = *events.borrow_and_update();
+            let plan = {
+                let published = self.shared.read_published();
+                if wait {
+                    let after_seq =
+                        published.validate_cursor(self.shared.root_id, self.id, after)?;
+                    let ready = published
+                        .streams
+                        .get(&self.id)
+                        .is_some_and(|stream| stream.has_pending_after(after_seq));
+                    if !ready {
+                        None
+                    } else {
+                        match published.prepare_read(
+                            self.shared.root_id,
+                            self.id,
+                            after,
+                            limits,
+                            &self.shared.segments_directory,
+                        ) {
+                            Ok(plan) => plan,
+                            Err(error) => {
+                                drop(published);
+                                if error.poisons_root() {
+                                    self.shared.poison(OperationKind::Read, &error);
+                                }
+                                return Err(error);
+                            }
+                        }
+                    }
+                } else {
+                    match published.prepare_read(
+                        self.shared.root_id,
+                        self.id,
+                        after,
+                        limits,
+                        &self.shared.segments_directory,
+                    ) {
+                        Ok(plan) => plan,
+                        Err(error) => {
+                            drop(published);
+                            if error.poisons_root() {
+                                self.shared.poison(OperationKind::Read, &error);
+                            }
+                            return Err(error);
+                        }
+                    }
+                }
+            };
+            let Some(plan) = plan else {
+                if !wait {
+                    return Ok(None);
+                }
+                self.shared
+                    .wait_for_change(&mut events, WaitKind::Readiness)
+                    .await?;
+                continue;
+            };
+            let weak = Arc::downgrade(&self.shared);
+            let job_activity = StorageJobActivity::new(&weak, StorageJobKind::Read);
+            if let Err(error) = self.shared.ensure_running() {
+                drop(job_activity);
+                return Err(error);
+            }
+            let result = run_blocking_guarded(
+                self.shared.runtime.clone(),
+                move || plan.execute(),
+                job_activity,
+            )
+            .await
+            .and_then(|inner| inner);
+            match result {
+                Ok(snapshot) => return Ok(Some(snapshot)),
+                Err(error) => {
+                    if error.poisons_root() {
+                        self.shared.poison(OperationKind::Read, &error);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// Durably evicts the oldest pending records in this stream without reading
+    /// payload bytes from disk.
+    ///
+    /// Eviction advances in sequence order until the evicted records account for
+    /// at least `min_encoded_bytes` on disk (capped at `max_release_records`
+    /// per call) or no pending records remain. Passing `0` is a no-op.
+    pub async fn evict_oldest(&self, min_encoded_bytes: u64) -> Result<EvictReport> {
+        let activity = OperationActivity::new(
+            &self.shared.operations.evict,
+            self.shared.detailed_observability,
+        );
+        let result = async {
+            self.shared.ensure_running()?;
+            if min_encoded_bytes == 0 {
+                return Ok(EvictReport::default());
+            }
+            let (reply, response) = oneshot::channel();
+            let permit = self.shared.reserve_running().await?;
+            permit.send(Command::EvictOldest {
+                queued_at: self.shared.dispatch_timestamp(),
+                stream_id: self.id,
+                min_encoded_bytes,
+                reply,
+            });
+            receive_response(&self.shared, response).await
+        }
+        .await;
+        match result {
+            Ok(report) => {
+                activity.succeed(report.records, report.payload_bytes);
+                Ok(report)
             }
             Err(error) => {
                 activity.fail();
@@ -631,10 +782,10 @@ impl Stream {
             .map_err(|_| Error::invalid_config("append record count does not fit u64"))?;
         if let Some(highwater) = self
             .shared
-            .read_view()
+            .read_published()
             .streams
             .get(&self.id)
-            .map(|stream| stream.highwater)
+            .and_then(|stream| stream.highwater)
         {
             highwater
                 .checked_add(count)
@@ -644,8 +795,11 @@ impl Stream {
     }
 
     fn preflight_release(&self, ids: &[RecordId]) -> Result<()> {
-        let view = self.shared.read_view();
-        let highwater = view.streams.get(&self.id).map(|stream| stream.highwater);
+        let published = self.shared.read_published();
+        let highwater = published
+            .streams
+            .get(&self.id)
+            .and_then(|stream| stream.highwater);
         for id in ids {
             if id.root_id() != self.shared.root_id || id.stream_id() != self.id {
                 return Err(Error::RecordIdScopeMismatch {
@@ -753,16 +907,21 @@ impl Shared {
         }
     }
 
-    fn read_view(&self) -> std::sync::RwLockReadGuard<'_, View> {
-        self.view
+    fn read_published(&self) -> std::sync::RwLockReadGuard<'_, PublishedState> {
+        self.published
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn stats(&self) -> RootStats {
         let (storage, commits, maintenance, recovery) = {
-            let view = self.read_view();
-            (view.storage, view.commits, view.maintenance, view.recovery)
+            let published = self.read_published();
+            (
+                published.storage,
+                published.commits,
+                published.maintenance,
+                published.recovery,
+            )
         };
         RootStats {
             detailed_timings: self.detailed_observability,
@@ -831,6 +990,7 @@ impl Shared {
                         operation,
                         OperationKind::Append
                             | OperationKind::Release
+                            | OperationKind::Evict
                             | OperationKind::Reclaim
                             | OperationKind::SegmentRollover
                             | OperationKind::StatePublication
@@ -864,8 +1024,8 @@ impl Command {
     fn queued_at(&self) -> Option<Instant> {
         match self {
             Self::Append { queued_at, .. }
-            | Self::Read { queued_at, .. }
             | Self::Release { queued_at, .. }
+            | Self::EvictOldest { queued_at, .. }
             | Self::Reclaim { queued_at, .. } => *queued_at,
         }
     }
@@ -918,6 +1078,7 @@ impl AtomicOperationStats {
             append: self.append.snapshot(),
             read: self.read.snapshot(),
             release: self.release.snapshot(),
+            evict: self.evict.snapshot(),
             reclaim: self.reclaim.snapshot(),
         }
     }
@@ -929,6 +1090,7 @@ impl AtomicStorageJobStats {
             StorageJobKind::Append => &self.append,
             StorageJobKind::Read => &self.read,
             StorageJobKind::Release => &self.release,
+            StorageJobKind::Evict => &self.evict,
             StorageJobKind::Reclaim => &self.reclaim,
             StorageJobKind::SegmentRollover => &self.segment_rollover,
         }
@@ -940,6 +1102,7 @@ impl AtomicStorageJobStats {
             append: self.append.snapshot(),
             read: self.read.snapshot(),
             release: self.release.snapshot(),
+            evict: self.evict.snapshot(),
             reclaim: self.reclaim.snapshot(),
             segment_rollover: self.segment_rollover.snapshot(),
         }
@@ -1137,12 +1300,12 @@ async fn reactor_loop(
             )
             .await;
             match result {
-                Ok(_) => publish_storage(&shared, storage.as_ref(), &[]),
+                Ok(_) => notify_if_changed(&shared, storage.as_mut()),
                 Err(error) => {
                     if error.poisons_root() {
                         mark_poisoned(&shared, OperationKind::Reclaim, &error);
                     }
-                    publish_storage(&shared, storage.as_ref(), &[]);
+                    notify_if_changed(&shared, storage.as_mut());
                 }
             }
             age_timer = observed_age_timer(&runtime, storage.as_ref(), &shared);
@@ -1173,12 +1336,12 @@ async fn reactor_loop(
                         )
                         .await;
                         match result {
-                            Ok(_) => publish_storage(&shared, storage.as_ref(), &[]),
+                            Ok(_) => notify_if_changed(&shared, storage.as_mut()),
                             Err(error) if error.poisons_root() => {
                                 mark_poisoned(&shared, OperationKind::SegmentRollover, &error);
-                                publish_storage(&shared, storage.as_ref(), &[]);
+                                notify_if_changed(&shared, storage.as_mut());
                             }
-                            Err(_) => publish_storage(&shared, storage.as_ref(), &[]),
+                            Err(_) => notify_if_changed(&shared, storage.as_mut()),
                         }
                         age_timer = observed_age_timer(&runtime, storage.as_ref(), &shared);
                         continue;
@@ -1300,20 +1463,13 @@ async fn reactor_loop(
                         records: records.clone(),
                     })
                     .collect::<Vec<_>>();
-                let changed_streams = entries
-                    .iter()
-                    .map(|(stream_id, _, _, _)| *stream_id)
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect::<Vec<_>>();
                 let count = entries.len();
-                let bounded = !matches!(capacity, Capacity::Unbounded);
                 let result = storage_job(
                     runtime.clone(),
                     &mut storage,
                     &shared,
                     StorageJobKind::Append,
-                    move |storage| Ok(execute_append_job(storage, units, bounded)),
+                    move |storage| Ok(execute_append_job(storage, units, capacity)),
                 )
                 .await;
                 match &result {
@@ -1327,7 +1483,7 @@ async fn reactor_loop(
                     }
                     _ => {}
                 }
-                publish_storage(&shared, storage.as_ref(), &changed_streams);
+                notify_if_changed(&shared, storage.as_mut());
                 age_timer = observed_age_timer(&runtime, storage.as_ref(), &shared);
                 let completed = match result {
                     Ok(AppendJob::Complete { outputs, selected })
@@ -1369,7 +1525,7 @@ async fn reactor_loop(
                                 let _ = reply.send(AppendReply::Wait { records });
                             }
                             Capacity::Bounded {
-                                when_full: FullPolicy::RejectNew,
+                                when_full: FullPolicy::RejectNew | FullPolicy::DropOldest,
                                 ..
                             } => {
                                 let _ = reply.send(AppendReply::Complete(Err(
@@ -1420,31 +1576,6 @@ async fn reactor_loop(
                 };
                 mark_completed(&shared, completed);
             }
-            Command::Read {
-                queued_at: _,
-                stream_id,
-                limits,
-                reply,
-            } => {
-                let result = storage_job(
-                    runtime.clone(),
-                    &mut storage,
-                    &shared,
-                    StorageJobKind::Read,
-                    move |storage| storage.read(stream_id, limits),
-                )
-                .await;
-                let poisons = result.as_ref().err().is_some_and(Error::poisons_root);
-                if poisons {
-                    mark_poisoned(
-                        &shared,
-                        OperationKind::Read,
-                        result.as_ref().expect_err("poisoning read has error"),
-                    );
-                }
-                let _ = reply.send(result);
-                mark_completed(&shared, 1);
-            }
             Command::Release {
                 queued_at: _,
                 stream_id,
@@ -1489,12 +1620,6 @@ async fn reactor_loop(
                     }
                 }
                 let count = entries.len();
-                let changed_streams = entries
-                    .iter()
-                    .map(|(stream_id, _, _, _)| *stream_id)
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect::<Vec<_>>();
                 let units = entries
                     .iter_mut()
                     .map(|(stream_id, ids, _, _)| ReleaseUnit {
@@ -1518,7 +1643,7 @@ async fn reactor_loop(
                         result.as_ref().expect_err("poisoning release has error"),
                     );
                 }
-                publish_storage(&shared, storage.as_ref(), &changed_streams);
+                notify_if_changed(&shared, storage.as_mut());
                 match result {
                     Ok(()) => {
                         for (_, _, _, reply) in entries {
@@ -1540,6 +1665,32 @@ async fn reactor_loop(
                 }
                 mark_completed(&shared, count);
             }
+            Command::EvictOldest {
+                queued_at: _,
+                stream_id,
+                min_encoded_bytes,
+                reply,
+            } => {
+                let result = storage_job(
+                    runtime.clone(),
+                    &mut storage,
+                    &shared,
+                    StorageJobKind::Evict,
+                    move |storage| storage.evict_stream_oldest(stream_id, min_encoded_bytes),
+                )
+                .await;
+                let poisons = result.as_ref().err().is_some_and(Error::poisons_root);
+                if poisons {
+                    mark_poisoned(
+                        &shared,
+                        OperationKind::Evict,
+                        result.as_ref().expect_err("poisoning evict has error"),
+                    );
+                }
+                notify_if_changed(&shared, storage.as_mut());
+                let _ = reply.send(result);
+                mark_completed(&shared, 1);
+            }
             Command::Reclaim {
                 queued_at: _,
                 reply,
@@ -1560,7 +1711,7 @@ async fn reactor_loop(
                         result.as_ref().expect_err("poisoning reclaim has error"),
                     );
                 }
-                publish_storage(&shared, storage.as_ref(), &[]);
+                notify_if_changed(&shared, storage.as_mut());
                 let _ = reply.send(result);
                 mark_completed(&shared, 1);
                 age_timer = observed_age_timer(&runtime, storage.as_ref(), &shared);
@@ -1572,13 +1723,13 @@ async fn reactor_loop(
 fn execute_append_job(
     storage: &mut Storage,
     mut units: Vec<AppendUnit>,
-    bounded: bool,
+    capacity: Capacity,
 ) -> AppendJob {
     let physical_limit = match storage.append_prefix_for_active_segment(&units) {
         Ok(limit) => limit,
         Err(error) => return AppendJob::Failure { error, selected: 1 },
     };
-    if !bounded {
+    let Capacity::Bounded { when_full, .. } = capacity else {
         let selected_units = units.drain(..physical_limit).collect();
         return match storage.append_group(selected_units) {
             Ok(outputs) => AppendJob::Complete {
@@ -1590,7 +1741,7 @@ fn execute_append_job(
                 selected: physical_limit,
             },
         };
-    }
+    };
 
     let selection = (|| -> Result<(Option<usize>, CapacityCheck)> {
         let mut physical_limit = physical_limit;
@@ -1600,6 +1751,22 @@ fn execute_append_job(
             storage.reclaim(ReclaimKind::Automatic)?;
             physical_limit = storage.append_prefix_for_active_segment(&units)?;
             selected = largest_admissible_append_prefix(storage, &units[..physical_limit])?;
+        }
+        if matches!(selected.1, CapacityCheck::Wait { .. })
+            && storage.manifest_has_uncompacted_frames()
+        {
+            storage.compact_manifest_for_capacity()?;
+            physical_limit = storage.append_prefix_for_active_segment(&units)?;
+            selected = largest_admissible_append_prefix(storage, &units[..physical_limit])?;
+        }
+        if when_full == FullPolicy::DropOldest {
+            while matches!(selected.1, CapacityCheck::Wait { .. }) {
+                if !storage.evict_oldest_segment()? {
+                    break;
+                }
+                physical_limit = storage.append_prefix_for_active_segment(&units)?;
+                selected = largest_admissible_append_prefix(storage, &units[..physical_limit])?;
+            }
         }
         Ok(selected)
     })();
@@ -1699,14 +1866,22 @@ where
 {
     let current = storage.take().ok_or(Error::Poisoned)?;
     let activity = StorageJobActivity::new(shared, kind);
+    let publish_shared = shared.clone();
     match run_blocking_guarded(
         runtime,
         move || {
+            let activity = activity;
             let mut storage = current;
+            storage.set_defer_stats_publication(true);
             let result = job(&mut storage);
+            storage.set_defer_stats_publication(false);
+            drop(activity);
+            if let Err(error) = storage.flush_published_stats() {
+                mark_poisoned(&publish_shared, OperationKind::StatePublication, &error);
+            }
             (storage, result)
         },
-        activity,
+        (),
     )
     .await
     {
@@ -1718,85 +1893,11 @@ where
     }
 }
 
-fn view_from_storage(storage: &Storage) -> Result<View> {
-    let known_streams = storage.known_streams();
-    let streams = known_streams
-        .iter()
-        .map(|stream_id| {
-            (
-                *stream_id,
-                PublishedStream {
-                    stats: storage.stream_stats(*stream_id),
-                    highwater: storage
-                        .stream_highwater(*stream_id)
-                        .expect("known stream has a highwater"),
-                },
-            )
-        })
-        .collect();
-    Ok(View {
-        storage: storage.storage_stats()?,
-        commits: storage.commit_stats(),
-        maintenance: storage.maintenance_stats(),
-        recovery: storage.recovery_stats(),
-        known_streams,
-        streams,
-    })
-}
-
-fn publish_storage(shared: &Weak<Shared>, storage: Option<&Storage>, streams: &[StreamId]) {
-    let (Some(shared), Some(storage)) = (shared.upgrade(), storage) else {
-        return;
-    };
-    let commits = storage.commit_stats();
-    let maintenance = storage.maintenance_stats();
-    let recovery = storage.recovery_stats();
-    let storage_stats = match storage.storage_stats() {
-        Ok(stats) => stats,
-        Err(error) => {
-            let mut current = shared
-                .view
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            current.commits = commits;
-            current.maintenance = maintenance;
-            current.recovery = recovery;
-            drop(current);
-            mark_poisoned(
-                &Arc::downgrade(&shared),
-                OperationKind::StatePublication,
-                &error,
-            );
-            return;
+fn notify_if_changed(shared: &Weak<Shared>, storage: Option<&mut Storage>) {
+    if storage.is_some_and(Storage::take_state_changed) {
+        if let Some(shared) = shared.upgrade() {
+            shared.notify();
         }
-    };
-    let mut current = shared
-        .view
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut state_changed = current.storage != storage_stats;
-    current.storage = storage_stats;
-    current.commits = commits;
-    current.maintenance = maintenance;
-    current.recovery = recovery;
-    for stream_id in streams {
-        let stats = storage.stream_stats(*stream_id);
-        if let Some(highwater) = storage.stream_highwater(*stream_id) {
-            let published = PublishedStream { stats, highwater };
-            state_changed |= current.streams.get(stream_id) != Some(&published);
-            current.streams.insert(*stream_id, published);
-            if let Err(index) = current.known_streams.binary_search(stream_id) {
-                current.known_streams.insert(index, *stream_id);
-                state_changed = true;
-            }
-        } else if let Some(published) = current.streams.get_mut(stream_id) {
-            state_changed |= published.stats != stats;
-            published.stats = stats;
-        }
-    }
-    drop(current);
-    if state_changed {
-        shared.notify();
     }
 }
 
@@ -1823,10 +1924,10 @@ fn reject_poisoned(command: Command) {
         Command::Append { reply, .. } => {
             let _ = reply.send(AppendReply::Complete(Err(Error::Poisoned)));
         }
-        Command::Read { reply, .. } => {
+        Command::Release { reply, .. } => {
             let _ = reply.send(Err(Error::Poisoned));
         }
-        Command::Release { reply, .. } => {
+        Command::EvictOldest { reply, .. } => {
             let _ = reply.send(Err(Error::Poisoned));
         }
         Command::Reclaim { reply, .. } => {
@@ -1877,6 +1978,7 @@ mod tests {
     #[derive(Default)]
     struct BlockingGate {
         blocked: AtomicBool,
+        block_once: AtomicBool,
         entered: AtomicBool,
         mutex: Mutex<()>,
         ready: Condvar,
@@ -1890,10 +1992,18 @@ mod tests {
     impl GatedRuntime {
         fn block_storage(&self) {
             self.gate.entered.store(false, Ordering::Release);
+            self.gate.block_once.store(false, Ordering::Release);
             self.gate.blocked.store(true, Ordering::Release);
         }
 
+        fn block_next_storage_job(&self) {
+            self.gate.entered.store(false, Ordering::Release);
+            self.gate.blocked.store(true, Ordering::Release);
+            self.gate.block_once.store(true, Ordering::Release);
+        }
+
         fn unblock_storage(&self) {
+            self.gate.block_once.store(false, Ordering::Release);
             self.gate.blocked.store(false, Ordering::Release);
             self.gate.ready.notify_all();
         }
@@ -1954,10 +2064,15 @@ mod tests {
             job: Box<dyn FnOnce() + Send + 'static>,
         ) -> std::result::Result<(), RuntimeError> {
             let gate = self.gate.clone();
+            let should_park = if gate.block_once.swap(false, Ordering::AcqRel) {
+                true
+            } else {
+                gate.blocked.load(Ordering::Acquire) && !gate.entered.load(Ordering::Acquire)
+            };
             let handle = std::thread::Builder::new()
                 .name("camus-test-gated-blocking".to_string())
                 .spawn(move || {
-                    if gate.blocked.load(Ordering::Acquire) {
+                    if should_park && gate.blocked.load(Ordering::Acquire) {
                         gate.entered.store(true, Ordering::Release);
                         let guard = gate.mutex.lock().unwrap();
                         drop(
@@ -2292,6 +2407,152 @@ mod tests {
         log.shutdown().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn reads_complete_concurrently_while_an_append_is_blocked_in_storage() {
+        let directory = TempDir::new().unwrap();
+        let runtime = Arc::new(GatedRuntime::default());
+        let log = Log::open(config(&directory).with_runtime(runtime.clone()))
+            .await
+            .unwrap();
+        let stream = log.stream(StreamId::new(32));
+        let seed_id = stream
+            .append(Record::new(Bytes::from_static(b"durable-seed")))
+            .await
+            .unwrap();
+
+        runtime.block_next_storage_job();
+        let append_stream = stream.clone();
+        let blocked_append = tokio::spawn(async move {
+            append_stream
+                .append(Record::new(Bytes::from_static(b"blocked-in-sync")))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !runtime.gate.entered.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("append storage job did not park at the gate");
+
+        let read_snapshot = tokio::time::timeout(
+            Duration::from_secs(5),
+            stream.read(ReadLimits::new(8, 1024)),
+        )
+        .await
+        .expect("concurrent read blocked behind parked append")
+        .unwrap();
+        assert_eq!(read_snapshot.len(), 1);
+        assert_eq!(read_snapshot[0].id, seed_id);
+        assert_eq!(
+            read_snapshot[0].payload,
+            Bytes::from_static(b"durable-seed")
+        );
+
+        let try_snapshot = tokio::time::timeout(
+            Duration::from_secs(5),
+            stream.try_read(ReadLimits::new(8, 1024)),
+        )
+        .await
+        .expect("concurrent try_read blocked behind parked append")
+        .unwrap()
+        .expect("seed record remains readable");
+        assert_eq!(try_snapshot.len(), 1);
+        assert_eq!(try_snapshot[0].id, seed_id);
+        assert!(runtime.gate.blocked.load(Ordering::Acquire));
+
+        runtime.unblock_storage();
+        let next_id = blocked_append.await.unwrap().unwrap();
+        let tail = stream
+            .try_read_after(Some(seed_id), ReadLimits::new(8, 1024))
+            .await
+            .unwrap()
+            .expect("unblocked append became readable");
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].id, next_id);
+
+        stream.release(vec![seed_id, next_id]).await.unwrap();
+        log.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn interleaved_reads_do_not_split_queued_append_group_commits() {
+        let directory = TempDir::new().unwrap();
+        let stream_id = StreamId::new(33);
+        let seed_id = {
+            let log = Log::open(config(&directory)).await.unwrap();
+            let id = log
+                .stream(stream_id)
+                .append(Record::new(Bytes::from_static(b"seed")))
+                .await
+                .unwrap();
+            log.shutdown().await.unwrap();
+            id
+        };
+
+        let runtime = Arc::new(HeldRuntime::default());
+        let log = Log::open(config(&directory).with_runtime(runtime.clone()))
+            .await
+            .unwrap();
+        let stream = log.stream(stream_id);
+        let first_stream = stream.clone();
+        let second_stream = stream.clone();
+
+        let first = tokio::spawn(async move {
+            first_stream
+                .append(Record::new(Bytes::from_static(b"first")))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while log.stats().pressure.queue_depth != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first append did not enter held reactor queue");
+
+        // Interleave reads while the reactor is held and between queued appends.
+        let observed = stream.read(ReadLimits::new(8, 1024)).await.unwrap();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].id, seed_id);
+
+        let second = tokio::spawn(async move {
+            second_stream
+                .append(Record::new(Bytes::from_static(b"second")))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while log.stats().pressure.queue_depth != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("second append did not enter held reactor queue");
+
+        let try_observed = stream
+            .try_read(ReadLimits::new(8, 1024))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(try_observed.len(), 1);
+        assert_eq!(try_observed[0].id, seed_id);
+
+        runtime.start_reactor();
+        let first_id = first.await.unwrap().unwrap();
+        let second_id = second.await.unwrap().unwrap();
+        let stats = log.stats();
+        assert_eq!(stats.commits.append_groups, 1);
+        assert_eq!(stats.commits.append_units, 2);
+        assert_eq!(stats.commits.append_records, 2);
+        assert_eq!(stats.operations.read.succeeded, 2);
+
+        stream
+            .release(vec![seed_id, first_id, second_id])
+            .await
+            .unwrap();
+        log.shutdown().await.unwrap();
+    }
+
     #[test]
     fn append_group_selection_uses_the_remaining_segment_prefix() {
         let directory = TempDir::new().unwrap();
@@ -2319,7 +2580,7 @@ mod tests {
             },
         ];
         assert!(matches!(
-            execute_append_job(&mut storage, next, false),
+            execute_append_job(&mut storage, next, Capacity::Unbounded),
             AppendJob::Complete { selected: 1, .. }
         ));
         assert_eq!(storage.stream_stats(StreamId::new(29)).pending_records, 2);
@@ -2332,7 +2593,7 @@ mod tests {
                     stream_id: StreamId::new(30),
                     records: vec![Record::new(Bytes::from(vec![2_u8; 22]))],
                 }],
-                false,
+                Capacity::Unbounded,
             ),
             AppendJob::Complete { selected: 1, .. }
         ));
