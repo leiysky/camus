@@ -3060,7 +3060,7 @@ mod tests {
         let release_stream = stream.clone();
         let release_a = tokio::spawn(async move { release_stream.release(vec![id_a]).await });
         tokio::time::timeout(Duration::from_secs(5), async {
-            while log.stats().pressure.queue_depth != 1 {
+            while log.stats().pressure.admitted_commands < 3 {
                 tokio::task::yield_now().await;
             }
         })
