@@ -454,10 +454,10 @@ projected_file_bytes
 
 - `checkpoint_rewrite_reserve` is the complete next-checkpoint upper bound for
   the current topology using worst-case bitmap release state;
-- `largest_manifest_group_reserve` is `max(release_frame, 80 + removal_group)`,
-  covering the largest valid bounded release frame or a seal frame plus a
-  four-frame removal batch derived from configuration and current segment
-  contents; and
+- `largest_manifest_group_reserve` is `max(release_frame, 80, 80 + removal_frame, removal_group)`,
+  covering the largest valid bounded release frame, a single seal frame, an
+  atomic seal-and-single-removal eviction pair, or a four-frame removal batch
+  derived from configuration and current segment contents; and
 - `active_segment_footer_reserve` is 48 bytes while an active segment exists.
 
 This maintenance headroom is inside `total_bytes`, changes with topology, and

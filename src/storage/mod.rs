@@ -103,6 +103,7 @@ pub(crate) struct ReadableSegment {
 #[derive(Default)]
 pub(crate) struct PublishedStreamState {
     pub(crate) highwater: Option<u64>,
+    pub(crate) closed_pending_records: Option<u64>,
     pub(crate) pending: BTreeMap<u64, RecordPointer>,
     pub(crate) pending_payload_bytes: u64,
     pub(crate) evicted_records: u64,
@@ -113,7 +114,9 @@ impl PublishedStreamState {
     pub(crate) fn stats(&self) -> StreamStats {
         StreamStats {
             durable_known: self.highwater.is_some(),
-            pending_records: u64::try_from(self.pending.len()).unwrap_or(u64::MAX),
+            pending_records: self
+                .closed_pending_records
+                .unwrap_or_else(|| u64::try_from(self.pending.len()).unwrap_or(u64::MAX)),
             pending_payload_bytes: self.pending_payload_bytes,
             evicted_records: self.evicted_records,
             evicted_payload_bytes: self.evicted_payload_bytes,
@@ -170,6 +173,17 @@ impl ReadPlan {
 }
 
 impl PublishedState {
+    pub(crate) fn close_files(&mut self) {
+        self.segments.clear();
+        for stream in self.streams.values_mut() {
+            if stream.closed_pending_records.is_none() {
+                stream.closed_pending_records =
+                    Some(u64::try_from(stream.pending.len()).unwrap_or(u64::MAX));
+            }
+            stream.pending.clear();
+        }
+    }
+
     pub(crate) fn validate_cursor(
         &self,
         root_id: RootId,
@@ -1593,6 +1607,7 @@ impl Storage {
         if let Some(active) = self.active_segment {
             if self.segments[&active].unreleased_records == 0 {
                 self.seal_active(SealReason::Reclaim)?;
+                self.maybe_compact_manifest()?;
             }
         }
         let limit = match kind {
@@ -1607,10 +1622,17 @@ impl Storage {
             .take(limit)
             .collect::<Vec<_>>();
         let mut report = ReclaimReport::default();
-        for batch in eligible.chunks(AUTOMATIC_RECLAIM_SEGMENTS_PER_JOB) {
+        let batches = eligible.chunks(AUTOMATIC_RECLAIM_SEGMENTS_PER_JOB).len();
+        for (index, batch) in eligible
+            .chunks(AUTOMATIC_RECLAIM_SEGMENTS_PER_JOB)
+            .enumerate()
+        {
             let reclaimed = self.reclaim_batch(batch)?;
             report.segments = report.segments.saturating_add(reclaimed.segments);
             report.bytes = report.bytes.saturating_add(reclaimed.bytes);
+            if index + 1 < batches {
+                self.maybe_compact_manifest()?;
+            }
         }
         if !report.is_empty() && self.segments.is_empty() {
             self.compact_manifest()?;
@@ -2275,10 +2297,13 @@ impl Storage {
         let removal_group = removal_frame
             .checked_mul(removal_frames)
             .ok_or_else(|| Error::invalid_config("removal group reserve overflow"))?;
-        let seal_and_removal = 80_u64
-            .checked_add(removal_group)
+        let seal_and_single_removal = 80_u64
+            .checked_add(removal_frame)
             .ok_or_else(|| Error::invalid_config("seal and removal reserve overflow"))?;
-        Ok(release_frame.max(seal_and_removal))
+        Ok(release_frame
+            .max(80)
+            .max(seal_and_single_removal)
+            .max(removal_group))
     }
 
     fn append_manifest_group(

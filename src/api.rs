@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 const RUNNING: u8 = 0;
 const SHUTTING_DOWN: u8 = 1;
@@ -59,6 +59,12 @@ struct Limits {
     max_bounded_release_group_bytes: u64,
 }
 
+#[derive(Default)]
+struct ActiveJobs {
+    count: AtomicUsize,
+    drained: Notify,
+}
+
 struct Shared {
     runtime: Arc<dyn Runtime>,
     sender: mpsc::Sender<Command>,
@@ -72,7 +78,7 @@ struct Shared {
     lifecycle: AtomicU8,
     shutdown_started: AtomicBool,
     reactor_finished: AtomicBool,
-    active_storage_jobs: AtomicUsize,
+    active_jobs: Arc<ActiveJobs>,
     queue_depth: AtomicUsize,
     admitted_commands: AtomicU64,
     command_queue_capacity: usize,
@@ -210,13 +216,15 @@ struct ReactorTask {
 
 struct ReactorTermination {
     shared: Weak<Shared>,
+    published: Arc<RwLock<PublishedState>>,
+    active_jobs: Arc<ActiveJobs>,
     finished: bool,
 }
 
 struct StorageJobActivity {
+    active_jobs: Arc<ActiveJobs>,
     shared: Weak<Shared>,
     kind: StorageJobKind,
-    armed: bool,
     started: Option<Instant>,
 }
 
@@ -264,20 +272,21 @@ impl Log {
         let (shutdown, shutdown_receiver) = watch::channel(false);
         let (events, _) = watch::channel(0_u64);
         let (health, _) = watch::channel(RootHealth::default());
+        let active_jobs = Arc::new(ActiveJobs::default());
         let shared = Arc::new(Shared {
             runtime: runtime.clone(),
             sender,
             shutdown,
             events,
             health,
-            published,
+            published: published.clone(),
             segments_directory,
             root_id,
             limits,
             lifecycle: AtomicU8::new(RUNNING),
             shutdown_started: AtomicBool::new(false),
             reactor_finished: AtomicBool::new(false),
-            active_storage_jobs: AtomicUsize::new(0),
+            active_jobs: active_jobs.clone(),
             queue_depth: AtomicUsize::new(0),
             admitted_commands: AtomicU64::new(0),
             command_queue_capacity: queue_capacity,
@@ -298,10 +307,14 @@ impl Log {
                 receiver,
                 shutdown_receiver,
                 weak.clone(),
+                published.clone(),
+                active_jobs.clone(),
                 limits,
             ))),
             termination: ReactorTermination {
                 shared: weak,
+                published,
+                active_jobs,
                 finished: false,
             },
         };
@@ -383,28 +396,30 @@ impl Log {
 
     /// Closes operation admission and drains every already admitted command.
     pub async fn shutdown(&self) -> Result<()> {
-        if self.shared.lifecycle.load(Ordering::Acquire) == CLOSED {
+        if self.shared.lifecycle.load(Ordering::SeqCst) == CLOSED {
             return Ok(());
         }
         let mut events = self.shared.events.subscribe();
         if !self.shared.shutdown_started.swap(true, Ordering::AcqRel) {
-            if self.shared.lifecycle.load(Ordering::Acquire) != POISONED {
-                self.shared
-                    .lifecycle
-                    .store(SHUTTING_DOWN, Ordering::Release);
+            if self
+                .shared
+                .lifecycle
+                .compare_exchange(RUNNING, SHUTTING_DOWN, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
                 self.shared.set_health_state(RootState::ShuttingDown);
             }
             self.shared.shutdown.send_replace(true);
             self.shared.notify();
         }
         loop {
-            if self.shared.lifecycle.load(Ordering::Acquire) == CLOSED {
+            if self.shared.lifecycle.load(Ordering::SeqCst) == CLOSED {
                 return Ok(());
             }
-            if self.shared.reactor_finished.load(Ordering::Acquire)
-                && self.shared.active_storage_jobs.load(Ordering::Acquire) == 0
+            if self.shared.reactor_finished.load(Ordering::SeqCst)
+                && self.shared.active_jobs.count.load(Ordering::SeqCst) == 0
             {
-                if self.shared.lifecycle.swap(CLOSED, Ordering::AcqRel) != CLOSED {
+                if self.shared.lifecycle.swap(CLOSED, Ordering::SeqCst) != CLOSED {
                     self.shared.set_health_state(RootState::Closed);
                     self.shared.notify();
                 }
@@ -605,9 +620,10 @@ impl Stream {
         loop {
             self.shared.ensure_running()?;
             let _ = *events.borrow_and_update();
-            let plan = {
+            let weak = Arc::downgrade(&self.shared);
+            let admitted = {
                 let published = self.shared.read_published();
-                if wait {
+                let plan = if wait {
                     let after_seq =
                         published.validate_cursor(self.shared.root_id, self.id, after)?;
                     let ready = published
@@ -651,9 +667,25 @@ impl Stream {
                             return Err(error);
                         }
                     }
+                };
+                match plan {
+                    Some(plan) => {
+                        let job_activity = StorageJobActivity::new(
+                            &self.shared.active_jobs,
+                            &weak,
+                            StorageJobKind::Read,
+                        );
+                        if let Err(error) = self.shared.ensure_running() {
+                            drop(plan);
+                            drop(job_activity);
+                            return Err(error);
+                        }
+                        Some((plan, job_activity))
+                    }
+                    None => None,
                 }
             };
-            let Some(plan) = plan else {
+            let Some((plan, job_activity)) = admitted else {
                 if !wait {
                     return Ok(None);
                 }
@@ -662,16 +694,20 @@ impl Stream {
                     .await?;
                 continue;
             };
-            let weak = Arc::downgrade(&self.shared);
-            let job_activity = StorageJobActivity::new(&weak, StorageJobKind::Read);
-            if let Err(error) = self.shared.ensure_running() {
-                drop(job_activity);
-                return Err(error);
-            }
+            let worker_shared = weak.clone();
             let result = run_blocking_guarded(
                 self.shared.runtime.clone(),
-                move || plan.execute(),
-                job_activity,
+                move || {
+                    let _activity = job_activity;
+                    let result = plan.execute();
+                    if let Err(error) = &result {
+                        if error.poisons_root() {
+                            mark_poisoned(&worker_shared, OperationKind::Read, error);
+                        }
+                    }
+                    result
+                },
+                (),
             )
             .await
             .and_then(|inner| inner);
@@ -690,9 +726,10 @@ impl Stream {
     /// Durably evicts the oldest pending records in this stream without reading
     /// payload bytes from disk.
     ///
-    /// Eviction advances in sequence order until the evicted records account for
-    /// at least `min_encoded_bytes` on disk (capped at `max_release_records`
-    /// per call) or no pending records remain. Passing `0` is a no-op.
+    /// Eviction advances in sequence order across `max_release_records`-bounded
+    /// manifest batches until the evicted records account for at least
+    /// `min_encoded_bytes` on disk or no pending records remain (so a single
+    /// call may evict the entire pending stream). Passing `0` is a no-op.
     pub async fn evict_oldest(&self, min_encoded_bytes: u64) -> Result<EvictReport> {
         let activity = OperationActivity::new(
             &self.shared.operations.evict,
@@ -887,7 +924,7 @@ impl Shared {
     }
 
     fn ensure_running(&self) -> Result<()> {
-        match self.lifecycle.load(Ordering::Acquire) {
+        match self.lifecycle.load(Ordering::SeqCst) {
             RUNNING => Ok(()),
             POISONED => Err(Error::Poisoned),
             SHUTTING_DOWN | CLOSED => Err(Error::Closed),
@@ -898,7 +935,7 @@ impl Shared {
     }
 
     fn channel_error(&self) -> Error {
-        match self.lifecycle.load(Ordering::Acquire) {
+        match self.lifecycle.load(Ordering::SeqCst) {
             POISONED => Error::Poisoned,
             SHUTTING_DOWN | CLOSED => Error::Closed,
             _ => Error::Runtime {
@@ -929,7 +966,7 @@ impl Shared {
             pressure: PressureStats {
                 command_queue_capacity: self.command_queue_capacity,
                 queue_depth: self.queue_depth.load(Ordering::Acquire),
-                active_storage_jobs: self.active_storage_jobs.load(Ordering::Acquire),
+                active_storage_jobs: self.active_jobs.count.load(Ordering::SeqCst),
                 admitted_commands: self.admitted_commands.load(Ordering::Acquire),
                 reactor_dispatch_wait: self.reactor_dispatch_wait.snapshot(),
                 storage_job_elapsed: self.storage_job_elapsed.snapshot(),
@@ -976,10 +1013,10 @@ impl Shared {
     }
 
     fn poison(&self, operation: OperationKind, error: &Error) {
-        if self.lifecycle.load(Ordering::Acquire) == CLOSED {
+        if self.lifecycle.load(Ordering::SeqCst) == CLOSED {
             return;
         }
-        self.lifecycle.store(POISONED, Ordering::Release);
+        self.lifecycle.store(POISONED, Ordering::SeqCst);
         let failure = FailureInfo {
             operation,
             error_kind: error.kind(),
@@ -995,7 +1032,7 @@ impl Shared {
                             | OperationKind::SegmentRollover
                             | OperationKind::StatePublication
                     ) || (operation == OperationKind::Reactor
-                        && self.active_storage_jobs.load(Ordering::Acquire) != 0) =>
+                        && self.active_jobs.count.load(Ordering::SeqCst) != 0) =>
                 {
                     DurabilityOutcome::Unknown
                 }
@@ -1207,13 +1244,14 @@ impl ReactorTermination {
             return;
         }
         self.finished = true;
+        close_published_files(&self.published);
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
-        if completed {
-            shared.lifecycle.store(CLOSED, Ordering::Release);
+        if completed && self.active_jobs.count.load(Ordering::SeqCst) == 0 {
+            shared.lifecycle.store(CLOSED, Ordering::SeqCst);
             shared.set_health_state(RootState::Closed);
-        } else if shared.lifecycle.load(Ordering::Acquire) != CLOSED {
+        } else if !completed && shared.lifecycle.load(Ordering::SeqCst) != CLOSED {
             shared.poison(
                 OperationKind::Reactor,
                 &Error::Runtime {
@@ -1221,23 +1259,21 @@ impl ReactorTermination {
                 },
             );
         }
-        shared.reactor_finished.store(true, Ordering::Release);
+        shared.reactor_finished.store(true, Ordering::SeqCst);
         shared.notify();
     }
 }
 
 impl StorageJobActivity {
-    fn new(shared: &Weak<Shared>, kind: StorageJobKind) -> Self {
-        let (armed, started) = if let Some(shared) = shared.upgrade() {
-            shared.active_storage_jobs.fetch_add(1, Ordering::AcqRel);
-            (true, shared.detailed_observability.then(Instant::now))
-        } else {
-            (false, None)
-        };
+    fn new(active_jobs: &Arc<ActiveJobs>, shared: &Weak<Shared>, kind: StorageJobKind) -> Self {
+        active_jobs.count.fetch_add(1, Ordering::SeqCst);
+        let started = shared
+            .upgrade()
+            .and_then(|shared| shared.detailed_observability.then(Instant::now));
         Self {
+            active_jobs: active_jobs.clone(),
             shared: shared.clone(),
             kind,
-            armed,
             started,
         }
     }
@@ -1245,22 +1281,43 @@ impl StorageJobActivity {
 
 impl Drop for StorageJobActivity {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let Some(shared) = self.shared.upgrade() else {
-            return;
-        };
-        if let Some(started) = self.started {
+        if let (Some(started), Some(shared)) = (self.started, self.shared.upgrade()) {
             let elapsed = started.elapsed();
             shared.storage_job_elapsed.observe(elapsed);
             shared.storage_jobs.observe(self.kind, elapsed);
         }
-        let previous = shared.active_storage_jobs.fetch_sub(1, Ordering::AcqRel);
+        let previous = self.active_jobs.count.fetch_sub(1, Ordering::SeqCst);
         debug_assert_ne!(previous, 0);
-        if previous == 1 && shared.reactor_finished.load(Ordering::Acquire) {
-            shared.notify();
+        if previous == 1 {
+            self.active_jobs.drained.notify_waiters();
+            if let Some(shared) = self.shared.upgrade() {
+                if shared.lifecycle.load(Ordering::SeqCst) != RUNNING
+                    || shared.reactor_finished.load(Ordering::SeqCst)
+                {
+                    shared.notify();
+                }
+            }
         }
+    }
+}
+
+fn close_published_files(published: &RwLock<PublishedState>) {
+    published
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .close_files();
+}
+
+fn begin_closing(shared: &Weak<Shared>) {
+    if let Some(shared) = shared.upgrade() {
+        if shared
+            .lifecycle
+            .compare_exchange(RUNNING, SHUTTING_DOWN, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            shared.set_health_state(RootState::ShuttingDown);
+        }
+        shared.notify();
     }
 }
 
@@ -1270,12 +1327,15 @@ async fn receive_response<T>(shared: &Shared, response: oneshot::Receiver<Result
         .unwrap_or_else(|_| Err(shared.channel_error()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reactor_loop(
     runtime: Arc<dyn Runtime>,
     storage: Storage,
     mut receiver: mpsc::Receiver<Command>,
     mut shutdown: watch::Receiver<bool>,
     shared: Weak<Shared>,
+    published: Arc<RwLock<PublishedState>>,
+    active_jobs: Arc<ActiveJobs>,
     limits: Limits,
 ) {
     let mut storage = Some(storage);
@@ -1294,6 +1354,7 @@ async fn reactor_loop(
             let result = storage_job(
                 runtime.clone(),
                 &mut storage,
+                &active_jobs,
                 &shared,
                 StorageJobKind::Reclaim,
                 |storage| storage.reclaim(ReclaimKind::Automatic),
@@ -1322,6 +1383,7 @@ async fn reactor_loop(
                     command = receiver.recv() => command,
                     _ = shutdown.changed() => {
                         closing = true;
+                        begin_closing(&shared);
                         receiver.close();
                         age_timer = None;
                         continue;
@@ -1330,6 +1392,7 @@ async fn reactor_loop(
                         let result = storage_job(
                             runtime.clone(),
                             &mut storage,
+                            &active_jobs,
                             &shared,
                             StorageJobKind::SegmentRollover,
                             |storage| storage.seal_expired(),
@@ -1352,6 +1415,7 @@ async fn reactor_loop(
                     command = receiver.recv() => command,
                     _ = shutdown.changed() => {
                         closing = true;
+                        begin_closing(&shared);
                         receiver.close();
                         continue;
                     }
@@ -1362,6 +1426,7 @@ async fn reactor_loop(
                 command = receiver.recv() => command,
                 _ = shutdown.changed() => {
                     closing = true;
+                    begin_closing(&shared);
                     receiver.close();
                     age_timer = None;
                     continue;
@@ -1467,6 +1532,7 @@ async fn reactor_loop(
                 let result = storage_job(
                     runtime.clone(),
                     &mut storage,
+                    &active_jobs,
                     &shared,
                     StorageJobKind::Append,
                     move |storage| Ok(execute_append_job(storage, units, capacity)),
@@ -1630,6 +1696,7 @@ async fn reactor_loop(
                 let result = storage_job(
                     runtime.clone(),
                     &mut storage,
+                    &active_jobs,
                     &shared,
                     StorageJobKind::Release,
                     move |storage| storage.release_group(units),
@@ -1674,6 +1741,7 @@ async fn reactor_loop(
                 let result = storage_job(
                     runtime.clone(),
                     &mut storage,
+                    &active_jobs,
                     &shared,
                     StorageJobKind::Evict,
                     move |storage| storage.evict_stream_oldest(stream_id, min_encoded_bytes),
@@ -1698,6 +1766,7 @@ async fn reactor_loop(
                 let result = storage_job(
                     runtime.clone(),
                     &mut storage,
+                    &active_jobs,
                     &shared,
                     StorageJobKind::Reclaim,
                     |storage| storage.reclaim(ReclaimKind::Explicit),
@@ -1718,6 +1787,19 @@ async fn reactor_loop(
             }
         }
     }
+
+    begin_closing(&shared);
+    close_published_files(&published);
+    loop {
+        let notified = active_jobs.drained.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if active_jobs.count.load(Ordering::SeqCst) == 0 {
+            break;
+        }
+        notified.await;
+    }
+    drop(storage);
 }
 
 fn execute_append_job(
@@ -1856,6 +1938,7 @@ fn reply_append_error(entries: Vec<AppendEntry>, error: Error) {
 async fn storage_job<T, F>(
     runtime: Arc<dyn Runtime>,
     storage: &mut Option<Storage>,
+    active_jobs: &Arc<ActiveJobs>,
     shared: &Weak<Shared>,
     kind: StorageJobKind,
     job: F,
@@ -1865,7 +1948,7 @@ where
     F: FnOnce(&mut Storage) -> Result<T> + Send + 'static,
 {
     let current = storage.take().ok_or(Error::Poisoned)?;
-    let activity = StorageJobActivity::new(shared, kind);
+    let activity = StorageJobActivity::new(active_jobs, shared, kind);
     let publish_shared = shared.clone();
     match run_blocking_guarded(
         runtime,
@@ -2154,8 +2237,11 @@ mod tests {
             .await
             .unwrap();
         let mut health_watch = log.watch_health();
-        let activity =
-            StorageJobActivity::new(&Arc::downgrade(&log.shared), StorageJobKind::Reclaim);
+        let activity = StorageJobActivity::new(
+            &log.shared.active_jobs,
+            &Arc::downgrade(&log.shared),
+            StorageJobKind::Reclaim,
+        );
 
         runtime.terminate_reactor();
 
@@ -2551,6 +2637,157 @@ mod tests {
             .await
             .unwrap();
         log.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_admitted_read_still_poisons_the_root_on_checksum_corruption() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let directory = TempDir::new().unwrap();
+        let runtime = Arc::new(GatedRuntime::default());
+        let log = Log::open(config(&directory).with_runtime(runtime.clone()))
+            .await
+            .unwrap();
+        let mut health_watch = log.watch_health();
+        let stream = log.stream(StreamId::new(34));
+        let marker = b"corrupt-cancelled-read-payload";
+        stream
+            .append(Record::new(Bytes::from_static(marker)))
+            .await
+            .unwrap();
+
+        let seg_path = std::fs::read_dir(directory.path().join("segments"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .next()
+            .expect("active segment file exists");
+        let raw = std::fs::read(&seg_path).unwrap();
+        let offset = raw
+            .windows(marker.len())
+            .position(|window| window == marker)
+            .expect("payload marker exists in segment");
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&seg_path)
+                .unwrap();
+            file.seek(SeekFrom::Start(offset as u64)).unwrap();
+            file.write_all(&[0xff]).unwrap();
+            file.sync_data().unwrap();
+        }
+
+        runtime.block_next_storage_job();
+        let read_stream = stream.clone();
+        let read_task =
+            tokio::spawn(async move { read_stream.read(ReadLimits::new(4, 1024)).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !runtime.gate.entered.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("read storage job did not park at the gate");
+
+        read_task.abort();
+        assert!(read_task.await.unwrap_err().is_cancelled());
+        runtime.unblock_storage();
+
+        let poisoned = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let current = health_watch.current();
+                if current.state == RootState::Poisoned {
+                    break current;
+                }
+                health_watch.changed().await.expect("health channel open");
+            }
+        })
+        .await
+        .expect("cancelled corrupted read did not poison root health");
+        let failure = poisoned.failure.expect("poisoned root records failure");
+        assert_eq!(failure.operation, OperationKind::Read);
+        assert_eq!(failure.error_kind, crate::ErrorKind::Corruption);
+
+        log.shutdown().await.unwrap();
+        assert_eq!(log.stats().pressure.active_storage_jobs, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_parked_read_and_drops_published_segment_files() {
+        let directory = TempDir::new().unwrap();
+        let runtime = Arc::new(GatedRuntime::default());
+        let log = Log::open(config(&directory).with_runtime(runtime.clone()))
+            .await
+            .unwrap();
+        let stream = log.stream(StreamId::new(35));
+        let id = stream
+            .append(Record::new(Bytes::from_static(b"parked-read-seed")))
+            .await
+            .unwrap();
+
+        let weak_file = {
+            let published = log.shared.read_published();
+            let segment = published
+                .segments
+                .values()
+                .next()
+                .expect("published segment exists");
+            Arc::downgrade(&segment.file)
+        };
+        assert!(weak_file.upgrade().is_some());
+
+        runtime.block_next_storage_job();
+        let read_stream = stream.clone();
+        let parked_read =
+            tokio::spawn(async move { read_stream.read(ReadLimits::new(4, 1024)).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !runtime.gate.entered.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("read storage job did not park at the gate");
+        assert_eq!(log.stats().pressure.active_storage_jobs, 1);
+
+        let mut shutdown = Box::pin(log.shutdown());
+        for _ in 0..16 {
+            tokio::select! {
+                biased;
+                result = &mut shutdown => panic!("shutdown completed while read was still parked: {result:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        assert_eq!(log.health().state, RootState::ShuttingDown);
+        assert!(matches!(
+            Log::open(config(&directory)).await,
+            Err(Error::RootInUse { .. })
+        ));
+
+        runtime.unblock_storage();
+        let snapshot = parked_read.await.unwrap().unwrap();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].id, id);
+        drop(snapshot);
+
+        tokio::time::timeout(Duration::from_secs(5), shutdown)
+            .await
+            .expect("shutdown did not finish after parked read drained")
+            .unwrap();
+        assert_eq!(log.stats().pressure.active_storage_jobs, 0);
+        assert_eq!(log.health().state, RootState::Closed);
+        assert!(
+            weak_file.upgrade().is_none(),
+            "closed Log/Stream handles still retained an open segment file"
+        );
+        assert_eq!(log.stats().storage.pending_records, 1);
+        assert_eq!(stream.stats().pending_records, 1);
+
+        let reopened = Log::open(config(&directory)).await.unwrap();
+        reopened
+            .stream(StreamId::new(35))
+            .release(vec![id])
+            .await
+            .unwrap();
+        reopened.shutdown().await.unwrap();
     }
 
     #[test]

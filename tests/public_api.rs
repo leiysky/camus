@@ -855,3 +855,47 @@ async fn stream_evict_oldest_advances_without_reading_payloads_and_spans_batches
     );
     reopened.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn tight_bounded_reject_new_root_preserves_1_0_reopen_headroom() {
+    let directory = tempfile::tempdir().unwrap();
+    let tight_config = Config::new(
+        directory.path(),
+        Capacity::Bounded {
+            total_bytes: 884,
+            when_full: FullPolicy::RejectNew,
+        },
+    )
+    .with_max_epoch_bytes(132)
+    .with_segment_bytes(256)
+    .with_max_release_records(1)
+    .with_max_commit_bytes(132);
+
+    let stream_id = StreamId::new(81);
+    let id = {
+        let log = Log::open(tight_config.clone()).await.unwrap();
+        let stream = log.stream(stream_id);
+        let id = stream
+            .append(Record::new(Bytes::from_static(b"four")))
+            .await
+            .unwrap();
+        let storage = log.stats().storage;
+        assert_eq!(storage.actual_file_bytes, 340);
+        assert_eq!(storage.maintenance_headroom_bytes, 544);
+        assert_eq!(storage.data_admissible_bytes, Some(0));
+        log.shutdown().await.unwrap();
+        id
+    };
+
+    let reopened = Log::open(tight_config).await.unwrap();
+    let storage = reopened.stats().storage;
+    assert_eq!(storage.actual_file_bytes, 340);
+    assert_eq!(storage.maintenance_headroom_bytes, 544);
+    let stream = reopened.stream(stream_id);
+    let snapshot = stream.read(ReadLimits::new(4, 64)).await.unwrap();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].id, id);
+    assert_eq!(snapshot[0].payload, Bytes::from_static(b"four"));
+    stream.release(vec![id]).await.unwrap();
+    reopened.shutdown().await.unwrap();
+}
