@@ -101,6 +101,8 @@ struct Shared {
     storage_job_elapsed: AtomicDurationStats,
     storage_jobs: AtomicStorageJobStats,
     detailed_observability: bool,
+    #[cfg(test)]
+    read_admission_gate: std::sync::Mutex<Option<Arc<tests::BlockingGate>>>,
 }
 
 #[derive(Default)]
@@ -308,6 +310,8 @@ impl Log {
             storage_job_elapsed: AtomicDurationStats::default(),
             storage_jobs: AtomicStorageJobStats::default(),
             detailed_observability,
+            #[cfg(test)]
+            read_admission_gate: std::sync::Mutex::new(None),
         });
         let weak = Arc::downgrade(&shared);
         let reactor = ReactorTask {
@@ -689,8 +693,14 @@ impl Stream {
                             &weak,
                             StorageJobKind::Read,
                         );
+                        #[cfg(test)]
+                        if let Some(gate) = self.shared.read_admission_gate.lock().unwrap().clone()
+                        {
+                            gate.park_if_blocked();
+                        }
                         if let Err(error) = self.shared.ensure_running() {
                             drop(plan);
+                            drop(published);
                             drop(job_activity);
                             return Err(error);
                         }
@@ -1318,12 +1328,7 @@ impl Drop for StorageJobActivity {
         let previous = self.active_jobs.count.fetch_sub(1, Ordering::SeqCst);
         debug_assert_ne!(previous, 0);
         if previous == 1 {
-            if self.active_jobs.reactor_finished.load(Ordering::SeqCst)
-                || self
-                    .shared
-                    .upgrade()
-                    .is_some_and(|shared| shared.lifecycle.load(Ordering::SeqCst) != RUNNING)
-            {
+            if self.active_jobs.reactor_finished.load(Ordering::SeqCst) {
                 close_published_files(&self.active_jobs.published);
             }
             self.active_jobs.drained.notify_waiters();
@@ -1826,7 +1831,6 @@ async fn reactor_loop(
     }
 
     begin_closing(&shared);
-    close_published_files(&published);
     loop {
         let notified = active_jobs.drained.notified();
         tokio::pin!(notified);
@@ -1836,6 +1840,7 @@ async fn reactor_loop(
         }
         notified.await;
     }
+    close_published_files(&published);
     drop(storage);
 }
 
@@ -2103,12 +2108,26 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct BlockingGate {
+    pub(super) struct BlockingGate {
         blocked: AtomicBool,
         block_once: AtomicBool,
         entered: AtomicBool,
         mutex: Mutex<()>,
         ready: Condvar,
+    }
+
+    impl BlockingGate {
+        pub(super) fn park_if_blocked(&self) {
+            if self.blocked.load(Ordering::Acquire) {
+                self.entered.store(true, Ordering::Release);
+                let guard = self.mutex.lock().unwrap();
+                drop(
+                    self.ready
+                        .wait_while(guard, |_| self.blocked.load(Ordering::Acquire))
+                        .unwrap(),
+                );
+            }
+        }
     }
 
     #[derive(Default)]
@@ -2943,6 +2962,266 @@ mod tests {
 
         assert_eq!(log.health().state, RootState::Closed);
         assert_eq!(stream.stats().pending_records, 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_queued_mutations_before_closing_published_index() {
+        let directory = TempDir::new().unwrap();
+        let runtime = Arc::new(HeldRuntime::default());
+        let log = Log::open(config(&directory).with_runtime(runtime.clone()))
+            .await
+            .unwrap();
+        let stream_id = StreamId::new(37);
+        let stream = log.stream(stream_id);
+
+        let append_stream = stream.clone();
+        let evict_stream = stream.clone();
+        let append = tokio::spawn(async move {
+            append_stream
+                .append(Record::new(Bytes::from_static(b"queued-before-shutdown")))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while log.stats().pressure.queue_depth != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("append did not enter held queue");
+
+        let evict = tokio::spawn(async move { evict_stream.evict_oldest(1).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while log.stats().pressure.queue_depth != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("evict_oldest did not enter held queue");
+
+        // Initiate shutdown (`lifecycle = SHUTTING_DOWN`) BEFORE starting the reactor so
+        // both queued commands execute while `lifecycle != RUNNING`.
+        let shutdown_log = log.clone();
+        let shutdown = tokio::spawn(async move { shutdown_log.shutdown().await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while log.health().state != RootState::ShuttingDown {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("shutdown did not enter ShuttingDown state");
+
+        runtime.start_reactor();
+        let id = append.await.unwrap().unwrap();
+        let report = evict.await.unwrap().unwrap();
+        shutdown.await.unwrap().unwrap();
+
+        assert_eq!(report.records, 1);
+        assert_eq!(log.stats().storage.pending_records, 0);
+        assert_eq!(stream.stats().pending_records, 0);
+        assert_eq!(stream.stats().evicted_records, 1);
+        assert!(log.shared.read_published().segments.is_empty());
+
+        let reopened = Log::open(config(&directory)).await.unwrap();
+        assert_eq!(reopened.stream(stream_id).stats().pending_records, 0);
+        reopened.stream(stream_id).release(vec![id]).await.unwrap();
+        reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queued_release_behind_parked_append_persists_across_shutdown() {
+        let directory = TempDir::new().unwrap();
+        let runtime = Arc::new(GatedRuntime::default());
+        let log = Log::open(config(&directory).with_runtime(runtime.clone()))
+            .await
+            .unwrap();
+        let stream_id = StreamId::new(38);
+        let stream = log.stream(stream_id);
+
+        let id_a = stream
+            .append(Record::new(Bytes::from_static(b"record-a")))
+            .await
+            .unwrap();
+
+        runtime.block_next_storage_job();
+        let append_stream = stream.clone();
+        let append_b = tokio::spawn(async move {
+            append_stream
+                .append(Record::new(Bytes::from_static(b"record-b")))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !runtime.gate.entered.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("append B did not park at the gate");
+
+        let release_stream = stream.clone();
+        let release_a = tokio::spawn(async move { release_stream.release(vec![id_a]).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while log.stats().pressure.queue_depth != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("release A was not admitted behind parked append B");
+
+        let shutdown_log = log.clone();
+        let shutdown = tokio::spawn(async move { shutdown_log.shutdown().await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while log.health().state != RootState::ShuttingDown {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("shutdown did not enter ShuttingDown state");
+
+        runtime.unblock_storage();
+        let id_b = append_b.await.unwrap().unwrap();
+        release_a.await.unwrap().unwrap();
+        shutdown.await.unwrap().unwrap();
+
+        let reopened = Log::open(config(&directory)).await.unwrap();
+        let reopened_stream = reopened.stream(stream_id);
+        let pending = reopened_stream
+            .read(ReadLimits::new(8, 1024))
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, id_b);
+        assert_eq!(pending[0].payload, Bytes::from_static(b"record-b"));
+        reopened_stream.release(vec![id_b]).await.unwrap();
+        reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_racing_shutdown_and_reactor_abort_at_admission_does_not_deadlock() {
+        // Case 1: ordinary shutdown racing the second read-admission check.
+        {
+            let directory = TempDir::new().unwrap();
+            let log = Log::open(config(&directory)).await.unwrap();
+            let stream = log.stream(StreamId::new(39));
+            let id = stream
+                .append(Record::new(Bytes::from_static(b"admission-race")))
+                .await
+                .unwrap();
+
+            let admission_gate = Arc::new(BlockingGate::default());
+            admission_gate.blocked.store(true, Ordering::Release);
+            *log.shared.read_admission_gate.lock().unwrap() = Some(admission_gate.clone());
+
+            let read_stream = stream.clone();
+            let read_task = tokio::task::spawn_blocking(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(read_stream.read(ReadLimits::new(4, 1024)))
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !admission_gate.entered.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("read did not pause at second admission check");
+
+            let shutdown_log = log.clone();
+            let shutdown = tokio::spawn(async move { shutdown_log.shutdown().await });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while log.health().state != RootState::ShuttingDown {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("shutdown did not enter ShuttingDown state");
+
+            admission_gate.blocked.store(false, Ordering::Release);
+            admission_gate.ready.notify_all();
+
+            let read_result = tokio::time::timeout(Duration::from_secs(5), read_task)
+                .await
+                .expect("rejected read deadlocked on published RwLock")
+                .unwrap();
+            assert!(matches!(read_result, Err(Error::Closed)));
+            tokio::time::timeout(Duration::from_secs(5), shutdown)
+                .await
+                .expect("shutdown deadlocked after rejected read")
+                .unwrap()
+                .unwrap();
+            assert!(log.shared.read_published().segments.is_empty());
+
+            let reopened = Log::open(config(&directory)).await.unwrap();
+            reopened
+                .stream(StreamId::new(39))
+                .release(vec![id])
+                .await
+                .unwrap();
+            reopened.shutdown().await.unwrap();
+        }
+
+        // Case 2: reactor abort (`reactor_finished = true`) racing the second read-admission check,
+        // where `drop(job_activity)` runs last-worker `close_published_files` on the reader thread.
+        {
+            let directory = TempDir::new().unwrap();
+            let runtime = Arc::new(GatedRuntime::default());
+            let log = Log::open(config(&directory).with_runtime(runtime.clone()))
+                .await
+                .unwrap();
+            let stream = log.stream(StreamId::new(40));
+            let id = stream
+                .append(Record::new(Bytes::from_static(b"abort-admission-race")))
+                .await
+                .unwrap();
+
+            let admission_gate = Arc::new(BlockingGate::default());
+            admission_gate.blocked.store(true, Ordering::Release);
+            *log.shared.read_admission_gate.lock().unwrap() = Some(admission_gate.clone());
+
+            let read_stream = stream.clone();
+            let read_task = tokio::task::spawn_blocking(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(read_stream.read(ReadLimits::new(4, 1024)))
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !admission_gate.entered.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("read did not pause at second admission check");
+
+            runtime.abort_reactor().await;
+            let shutdown_log = log.clone();
+            let shutdown = tokio::spawn(async move { shutdown_log.shutdown().await });
+
+            admission_gate.blocked.store(false, Ordering::Release);
+            admission_gate.ready.notify_all();
+
+            let read_result = tokio::time::timeout(Duration::from_secs(5), read_task)
+                .await
+                .expect("rejected read deadlocked on published RwLock after reactor abort")
+                .unwrap();
+            assert!(matches!(read_result, Err(Error::Poisoned)));
+            tokio::time::timeout(Duration::from_secs(5), shutdown)
+                .await
+                .expect("shutdown deadlocked after reactor abort and rejected read")
+                .unwrap()
+                .unwrap();
+            assert!(log.shared.read_published().segments.is_empty());
+
+            let reopened = Log::open(config(&directory)).await.unwrap();
+            reopened
+                .stream(StreamId::new(40))
+                .release(vec![id])
+                .await
+                .unwrap();
+            reopened.shutdown().await.unwrap();
+        }
     }
 
     #[test]
