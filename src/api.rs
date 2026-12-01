@@ -59,10 +59,22 @@ struct Limits {
     max_bounded_release_group_bytes: u64,
 }
 
-#[derive(Default)]
 struct ActiveJobs {
     count: AtomicUsize,
+    reactor_finished: AtomicBool,
+    published: Arc<RwLock<PublishedState>>,
     drained: Notify,
+}
+
+impl ActiveJobs {
+    fn new(published: Arc<RwLock<PublishedState>>) -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            reactor_finished: AtomicBool::new(false),
+            published,
+            drained: Notify::new(),
+        }
+    }
 }
 
 struct Shared {
@@ -77,7 +89,6 @@ struct Shared {
     limits: Limits,
     lifecycle: AtomicU8,
     shutdown_started: AtomicBool,
-    reactor_finished: AtomicBool,
     active_jobs: Arc<ActiveJobs>,
     queue_depth: AtomicUsize,
     admitted_commands: AtomicU64,
@@ -216,7 +227,6 @@ struct ReactorTask {
 
 struct ReactorTermination {
     shared: Weak<Shared>,
-    published: Arc<RwLock<PublishedState>>,
     active_jobs: Arc<ActiveJobs>,
     finished: bool,
 }
@@ -226,6 +236,7 @@ struct StorageJobActivity {
     shared: Weak<Shared>,
     kind: StorageJobKind,
     started: Option<Instant>,
+    observed: bool,
 }
 
 impl Log {
@@ -272,7 +283,7 @@ impl Log {
         let (shutdown, shutdown_receiver) = watch::channel(false);
         let (events, _) = watch::channel(0_u64);
         let (health, _) = watch::channel(RootHealth::default());
-        let active_jobs = Arc::new(ActiveJobs::default());
+        let active_jobs = Arc::new(ActiveJobs::new(published.clone()));
         let shared = Arc::new(Shared {
             runtime: runtime.clone(),
             sender,
@@ -285,7 +296,6 @@ impl Log {
             limits,
             lifecycle: AtomicU8::new(RUNNING),
             shutdown_started: AtomicBool::new(false),
-            reactor_finished: AtomicBool::new(false),
             active_jobs: active_jobs.clone(),
             queue_depth: AtomicUsize::new(0),
             admitted_commands: AtomicU64::new(0),
@@ -307,13 +317,12 @@ impl Log {
                 receiver,
                 shutdown_receiver,
                 weak.clone(),
-                published.clone(),
+                published,
                 active_jobs.clone(),
                 limits,
             ))),
             termination: ReactorTermination {
                 shared: weak,
-                published,
                 active_jobs,
                 finished: false,
             },
@@ -323,7 +332,7 @@ impl Log {
             .map_err(|error| Error::Runtime {
                 message: error.to_string(),
             })?;
-        if shared.reactor_finished.load(Ordering::Acquire) {
+        if shared.active_jobs.reactor_finished.load(Ordering::SeqCst) {
             return Err(Error::Runtime {
                 message: "root reactor terminated during startup".to_string(),
             });
@@ -416,9 +425,14 @@ impl Log {
             if self.shared.lifecycle.load(Ordering::SeqCst) == CLOSED {
                 return Ok(());
             }
-            if self.shared.reactor_finished.load(Ordering::SeqCst)
+            if self
+                .shared
+                .active_jobs
+                .reactor_finished
+                .load(Ordering::SeqCst)
                 && self.shared.active_jobs.count.load(Ordering::SeqCst) == 0
             {
+                close_published_files(&self.shared.published);
                 if self.shared.lifecycle.swap(CLOSED, Ordering::SeqCst) != CLOSED {
                     self.shared.set_health_state(RootState::Closed);
                     self.shared.notify();
@@ -1244,23 +1258,29 @@ impl ReactorTermination {
             return;
         }
         self.finished = true;
-        close_published_files(&self.published);
-        let Some(shared) = self.shared.upgrade() else {
-            return;
-        };
-        if completed && self.active_jobs.count.load(Ordering::SeqCst) == 0 {
-            shared.lifecycle.store(CLOSED, Ordering::SeqCst);
-            shared.set_health_state(RootState::Closed);
-        } else if !completed && shared.lifecycle.load(Ordering::SeqCst) != CLOSED {
-            shared.poison(
-                OperationKind::Reactor,
-                &Error::Runtime {
-                    message: "root reactor terminated before completing its lifecycle".to_string(),
-                },
-            );
+        if let Some(shared) = self.shared.upgrade() {
+            if completed && self.active_jobs.count.load(Ordering::SeqCst) == 0 {
+                shared.lifecycle.store(CLOSED, Ordering::SeqCst);
+                shared.set_health_state(RootState::Closed);
+            } else if !completed && shared.lifecycle.load(Ordering::SeqCst) != CLOSED {
+                shared.poison(
+                    OperationKind::Reactor,
+                    &Error::Runtime {
+                        message: "root reactor terminated before completing its lifecycle"
+                            .to_string(),
+                    },
+                );
+            }
         }
-        shared.reactor_finished.store(true, Ordering::SeqCst);
-        shared.notify();
+        self.active_jobs
+            .reactor_finished
+            .store(true, Ordering::SeqCst);
+        if self.active_jobs.count.load(Ordering::SeqCst) == 0 {
+            close_published_files(&self.active_jobs.published);
+        }
+        if let Some(shared) = self.shared.upgrade() {
+            shared.notify();
+        }
     }
 }
 
@@ -1275,24 +1295,41 @@ impl StorageJobActivity {
             shared: shared.clone(),
             kind,
             started,
+            observed: false,
+        }
+    }
+
+    fn observe_completed(&mut self) {
+        if self.observed {
+            return;
+        }
+        self.observed = true;
+        if let (Some(started), Some(shared)) = (self.started, self.shared.upgrade()) {
+            let elapsed = started.elapsed();
+            shared.storage_job_elapsed.observe(elapsed);
+            shared.storage_jobs.observe(self.kind, elapsed);
         }
     }
 }
 
 impl Drop for StorageJobActivity {
     fn drop(&mut self) {
-        if let (Some(started), Some(shared)) = (self.started, self.shared.upgrade()) {
-            let elapsed = started.elapsed();
-            shared.storage_job_elapsed.observe(elapsed);
-            shared.storage_jobs.observe(self.kind, elapsed);
-        }
+        self.observe_completed();
         let previous = self.active_jobs.count.fetch_sub(1, Ordering::SeqCst);
         debug_assert_ne!(previous, 0);
         if previous == 1 {
+            if self.active_jobs.reactor_finished.load(Ordering::SeqCst)
+                || self
+                    .shared
+                    .upgrade()
+                    .is_some_and(|shared| shared.lifecycle.load(Ordering::SeqCst) != RUNNING)
+            {
+                close_published_files(&self.active_jobs.published);
+            }
             self.active_jobs.drained.notify_waiters();
             if let Some(shared) = self.shared.upgrade() {
                 if shared.lifecycle.load(Ordering::SeqCst) != RUNNING
-                    || shared.reactor_finished.load(Ordering::SeqCst)
+                    || self.active_jobs.reactor_finished.load(Ordering::SeqCst)
                 {
                     shared.notify();
                 }
@@ -1950,29 +1987,36 @@ where
     let current = storage.take().ok_or(Error::Poisoned)?;
     let activity = StorageJobActivity::new(active_jobs, shared, kind);
     let publish_shared = shared.clone();
-    match run_blocking_guarded(
-        runtime,
-        move || {
-            let activity = activity;
+    let (return_tx, return_rx) = oneshot::channel();
+    runtime
+        .spawn_blocking(Box::new(move || {
+            let mut activity = activity;
             let mut storage = current;
             storage.set_defer_stats_publication(true);
             let result = job(&mut storage);
             storage.set_defer_stats_publication(false);
-            drop(activity);
+            activity.observe_completed();
             if let Err(error) = storage.flush_published_stats() {
                 mark_poisoned(&publish_shared, OperationKind::StatePublication, &error);
             }
-            (storage, result)
-        },
-        (),
-    )
-    .await
-    {
+            // Send `(storage, result)` before dropping `activity`. If the reactor
+            // terminated early and dropped `return_rx`, `send` drops `storage`
+            // (closing segment files and releasing `RootLock`) before `activity`
+            // clears `PublishedState` and decrements `active_jobs` to zero.
+            let _ = return_tx.send((storage, result));
+            drop(activity);
+        }))
+        .map_err(|error| Error::Runtime {
+            message: error.to_string(),
+        })?;
+    match return_rx.await {
         Ok((returned, result)) => {
             *storage = Some(returned);
             result
         }
-        Err(error) => Err(error),
+        Err(_) => Err(Error::Runtime {
+            message: "blocking runtime job terminated without a result".to_string(),
+        }),
     }
 }
 
@@ -2070,6 +2114,7 @@ mod tests {
     #[derive(Default)]
     struct GatedRuntime {
         gate: Arc<BlockingGate>,
+        reactor_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     }
 
     impl GatedRuntime {
@@ -2089,6 +2134,17 @@ mod tests {
             self.gate.block_once.store(false, Ordering::Release);
             self.gate.blocked.store(false, Ordering::Release);
             self.gate.ready.notify_all();
+        }
+
+        async fn abort_reactor(&self) {
+            let handle = self
+                .reactor_handle
+                .lock()
+                .unwrap()
+                .take()
+                .expect("spawned reactor task");
+            handle.abort();
+            let _ = handle.await;
         }
     }
 
@@ -2138,7 +2194,8 @@ mod tests {
 
     impl Runtime for GatedRuntime {
         fn spawn(&self, future: RuntimeFuture) -> std::result::Result<(), RuntimeError> {
-            drop(tokio::spawn(future));
+            let mut slot = self.reactor_handle.lock().unwrap();
+            *slot = Some(tokio::spawn(future));
             Ok(())
         }
 
@@ -2788,6 +2845,104 @@ mod tests {
             .await
             .unwrap();
         reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn aborted_reactor_during_first_append_releases_segment_file_on_shutdown() {
+        let directory = TempDir::new().unwrap();
+        let runtime = Arc::new(GatedRuntime::default());
+        let log = Log::open(config(&directory).with_runtime(runtime.clone()))
+            .await
+            .unwrap();
+        let stream = log.stream(StreamId::new(36));
+
+        runtime.block_next_storage_job();
+        let append_stream = stream.clone();
+        let first_append = tokio::spawn(async move {
+            append_stream
+                .append(Record::new(Bytes::from_static(b"first-append-after-abort")))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !runtime.gate.entered.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first append worker did not park at the gate");
+        assert_eq!(log.stats().pressure.active_storage_jobs, 1);
+
+        runtime.abort_reactor().await;
+        assert_eq!(log.health().state, RootState::Poisoned);
+        assert!(matches!(
+            stream
+                .append(Record::new(Bytes::from_static(b"after-loss")))
+                .await,
+            Err(Error::Poisoned)
+        ));
+        assert!(matches!(
+            stream.read(ReadLimits::new(4, 1024)).await,
+            Err(Error::Poisoned)
+        ));
+
+        let mut shutdown = Box::pin(log.shutdown());
+        for _ in 0..16 {
+            tokio::select! {
+                biased;
+                result = &mut shutdown => panic!("shutdown completed while append worker was still parked: {result:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        assert_eq!(log.stats().pressure.active_storage_jobs, 1);
+
+        runtime.unblock_storage();
+        assert!(matches!(first_append.await.unwrap(), Err(Error::Poisoned)));
+
+        tokio::time::timeout(Duration::from_secs(5), shutdown)
+            .await
+            .expect("shutdown did not finish after aborted-reactor append worker drained")
+            .unwrap();
+        assert_eq!(log.health().state, RootState::Closed);
+        assert_eq!(log.stats().pressure.active_storage_jobs, 0);
+        assert!(
+            log.shared.read_published().segments.is_empty(),
+            "closed Log still retained a published segment file after aborted reactor worker finished"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let canonical_root = directory.path().canonicalize().unwrap();
+            let open_root_fds = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                .filter(|target| target.starts_with(&canonical_root))
+                .collect::<Vec<_>>();
+            assert!(
+                open_root_fds.is_empty(),
+                "closed Log kept open root file descriptors: {open_root_fds:?}"
+            );
+        }
+
+        // Keep `log` and `stream` alive while reopening, draining, and unlinking the segment.
+        let reopened = Log::open(config(&directory)).await.unwrap();
+        let reopened_stream = reopened.stream(StreamId::new(36));
+        let recovered = reopened_stream
+            .read(ReadLimits::new(4, 1024))
+            .await
+            .unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(
+            recovered[0].payload,
+            Bytes::from_static(b"first-append-after-abort")
+        );
+        reopened_stream
+            .release(vec![recovered[0].id])
+            .await
+            .unwrap();
+        reopened.reclaim().await.unwrap();
+        reopened.shutdown().await.unwrap();
+
+        assert_eq!(log.health().state, RootState::Closed);
+        assert_eq!(stream.stats().pending_records, 1);
     }
 
     #[test]
