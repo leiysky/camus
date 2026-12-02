@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug)]
 pub(super) struct ControlSegment {
     pub(super) lifecycle: SegmentLifecycle,
+    pub(super) checkpoint_sealed: bool,
     pub(super) checkpoint_record_count: Option<u64>,
     pub(super) checkpoint_releases: Option<ReleaseEncoding>,
 }
@@ -368,6 +369,7 @@ fn scan_manifest_frames(
                 *segment_id,
                 ControlSegment {
                     lifecycle: segment.lifecycle,
+                    checkpoint_sealed: matches!(segment.lifecycle, SegmentLifecycle::Sealed(_)),
                     checkpoint_record_count: Some(segment.record_count),
                     checkpoint_releases: Some(segment.releases.clone()),
                 },
@@ -523,6 +525,7 @@ fn apply_frame(
                         sealed.segment_id,
                         ControlSegment {
                             lifecycle: SegmentLifecycle::Sealed(footer),
+                            checkpoint_sealed: false,
                             checkpoint_record_count: None,
                             checkpoint_releases: None,
                         },

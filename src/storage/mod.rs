@@ -675,6 +675,7 @@ impl Storage {
                 })
                 .or_insert(manifest::ControlSegment {
                     lifecycle: SegmentLifecycle::Sealed(*footer),
+                    checkpoint_sealed: false,
                     checkpoint_record_count: None,
                     checkpoint_releases: None,
                 });
@@ -3504,11 +3505,8 @@ fn rebuild_recovered_indexes(
                 "checkpoint record boundary does not match an epoch boundary",
             ));
         }
-        if control_segment.is_some_and(|entry| {
-            matches!(entry.lifecycle, SegmentLifecycle::Sealed(_))
-                && entry.checkpoint_record_count.is_some()
-                && baseline != record_count
-        }) {
+        if control_segment.is_some_and(|entry| entry.checkpoint_sealed && baseline != record_count)
+        {
             return Err(Error::corruption(
                 &segment.path,
                 0,
@@ -3959,6 +3957,7 @@ impl ReadonlyRoot {
                 })
                 .or_insert(manifest::ControlSegment {
                     lifecycle: SegmentLifecycle::Sealed(*footer),
+                    checkpoint_sealed: false,
                     checkpoint_record_count: None,
                     checkpoint_releases: None,
                 });
@@ -5537,6 +5536,44 @@ mod tests {
             Storage::open(config(&directory)),
             Err(Error::Corruption { .. })
         ));
+    }
+
+    #[test]
+    fn active_checkpoint_segment_that_gains_records_and_seals_in_log_recovers() {
+        let directory = TempDir::new().unwrap();
+        let stream_id = StreamId::new(1);
+        let cfg = Config::spool(directory.path(), 32 * 1024, crate::FullPolicy::DropOldest)
+            .with_segment_bytes(4 * 1024)
+            .with_max_epoch_bytes(3_800)
+            .with_max_commit_bytes(3_800);
+        {
+            let mut storage = Storage::open(cfg.clone()).unwrap();
+            storage
+                .append_group(vec![AppendUnit {
+                    stream_id,
+                    records: vec![Record::new(vec![b'a'; 512])],
+                }])
+                .unwrap();
+            // Compact `MANIFEST.chk` while segment 0 is still `Active` with 1 record.
+            storage.compact_manifest().unwrap();
+            // Append more records into segment 0 and roll over so `SegmentSealed(0)` is logged in
+            // `MANIFEST.log` after segment 0 grew past its checkpoint record count!
+            for _ in 0..8 {
+                storage
+                    .append_group(vec![AppendUnit {
+                        stream_id,
+                        records: vec![Record::new(vec![b'b'; 900])],
+                    }])
+                    .unwrap();
+            }
+        }
+        let snap = crate::ops::inspect(directory.path()).unwrap();
+        assert!(snap.pending_records > 0);
+        let reopened = Storage::open(cfg).unwrap();
+        assert_eq!(
+            reopened.storage_stats().unwrap().pending_records,
+            snap.pending_records
+        );
     }
 
     fn flip_last_byte(path: &Path) {
