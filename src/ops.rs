@@ -16,6 +16,7 @@
 //! Because these functions perform synchronous filesystem I/O, callers invoking
 //! them from an async executor should run them on a blocking thread pool.
 
+use crate::config::{Capacity, Config};
 use crate::error::{Error, Result};
 use crate::model::{EvictReport, ReadLimits, ReclaimReport, RecordId, RecoveryStats, StreamId};
 use crate::storage::{
@@ -354,6 +355,10 @@ pub struct PurgeReport {
     pub reclaimed: ReclaimReport,
     /// Whether `MANIFEST.log` was compacted after reclamation.
     pub manifest_compacted: bool,
+    /// Canonical root file bytes remaining after purging and reclamation.
+    pub actual_file_bytes_after: u64,
+    /// Live physical segments remaining after purging and reclamation.
+    pub live_segments_after: u64,
     /// Pending records remaining on this stream.
     pub remaining_pending_records: u64,
     /// Pending payload bytes remaining on this stream.
@@ -561,9 +566,19 @@ pub fn dump_stream(
 }
 
 /// Runs deterministic crash recovery, segment reclamation, and manifest
-/// compaction on an existing offline root.
+/// compaction on an existing offline root using unbounded maintenance capacity.
+///
+/// For roots that must subsequently reopen under a tight [`Capacity::Bounded`]
+/// budget, prefer [`repair_with_config`] so the resulting root is validated
+/// against that exact capacity and release-headroom configuration.
 pub fn repair(root: impl AsRef<Path>, options: RepairOptions) -> Result<RepairReport> {
-    let mut storage = Storage::open_existing_for_ops(root.as_ref())?;
+    repair_with_config(Config::new(root.as_ref(), Capacity::Unbounded), options)
+}
+
+/// Runs [`repair`] and validates that the resulting root satisfies `config`'s
+/// capacity and maintenance-headroom bounds.
+pub fn repair_with_config(config: Config, options: RepairOptions) -> Result<RepairReport> {
+    let mut storage = Storage::open_existing_for_ops_with_config(config, false)?;
     let root_id_hex = storage.root_id().to_hex();
     let recovery = storage.recovery();
     let before = storage.storage_stats()?;
@@ -577,6 +592,7 @@ pub fn repair(root: impl AsRef<Path>, options: RepairOptions) -> Result<RepairRe
         CompactMode::ShrinkOnly => storage.compact_manifest_for_ops(false)?,
         CompactMode::Force => storage.compact_manifest_for_ops(true)?,
     };
+    storage.ensure_within_configured_capacity()?;
     let after = storage.storage_stats()?;
     Ok(RepairReport {
         root_id_hex,
@@ -592,12 +608,49 @@ pub fn repair(root: impl AsRef<Path>, options: RepairOptions) -> Result<RepairRe
 
 /// Durably drops oldest pending records on `stream_id` without reading payloads
 /// from disk, then reclaims any newly emptied segments.
+///
+/// This convenience wrapper opens the root with [`Capacity::Unbounded`]. On a
+/// tightly bounded root, a partial purge that frees no segment still appends a
+/// `Release` frame to `MANIFEST.log`, increasing `actual_file_bytes` until a
+/// segment becomes reclaimable. Call [`purge_stream_with_config`] with the
+/// application's [`Config`] to preflight and enforce bounded reopen headroom
+/// before committing the purge.
 pub fn purge_stream(
     root: impl AsRef<Path>,
     stream_id: StreamId,
     target: PurgeTarget,
 ) -> Result<PurgeReport> {
-    let mut storage = Storage::open_existing_for_ops(root.as_ref())?;
+    purge_stream_with_config(
+        Config::new(root.as_ref(), Capacity::Unbounded),
+        stream_id,
+        target,
+    )
+}
+
+/// Durably drops oldest pending records on `stream_id` after preflighting that
+/// the post-purge, post-reclamation state fits `config`'s capacity and
+/// maintenance headroom.
+///
+/// When `config` uses [`Capacity::Bounded`] and the requested partial purge
+/// would leave the root unable to reopen within `total_bytes`, returns
+/// [`Error::ExceedsCapacity`] before writing any manifest frame to disk.
+pub fn purge_stream_with_config(
+    config: Config,
+    stream_id: StreamId,
+    target: PurgeTarget,
+) -> Result<PurgeReport> {
+    let mut storage = Storage::open_existing_for_ops_with_config(config, false)?;
+    match target {
+        PurgeTarget::OldestRecords(count) => {
+            storage.preflight_purge_capacity(stream_id, Some(count), None)?;
+        }
+        PurgeTarget::OldestEncodedBytes(bytes) => {
+            storage.preflight_purge_capacity(stream_id, None, Some(bytes))?;
+        }
+        PurgeTarget::All => {
+            storage.preflight_purge_capacity(stream_id, Some(u64::MAX), None)?;
+        }
+    }
     let root_id_hex = storage.root_id().to_hex();
     let purged = match target {
         PurgeTarget::OldestRecords(count) => {
@@ -608,6 +661,8 @@ pub fn purge_stream(
     };
     let reclaimed = storage.reclaim(ReclaimKind::Explicit)?;
     let manifest_compacted = storage.compact_manifest_for_ops(false)?;
+    storage.ensure_within_configured_capacity()?;
+    let after = storage.storage_stats()?;
     let remaining = storage.stream_stats_snapshot(stream_id);
     Ok(PurgeReport {
         root_id_hex,
@@ -615,6 +670,8 @@ pub fn purge_stream(
         purged,
         reclaimed,
         manifest_compacted,
+        actual_file_bytes_after: after.actual_file_bytes,
+        live_segments_after: after.live_segments,
         remaining_pending_records: remaining.pending_records,
         remaining_pending_payload_bytes: remaining.pending_payload_bytes,
     })

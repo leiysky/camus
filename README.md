@@ -232,9 +232,9 @@ binaries) and the standalone `camusctl` CLI:
 ```sh
 camusctl inspect <root> [--json]
 camusctl verify  <root> [--full | --pending-only | --metadata-only] [--json]
-camusctl repair  <root> [--no-reclaim] [--no-compact | --force-compact] [--json]
+camusctl repair  <root> [--no-reclaim] [--no-compact | --force-compact] [--capacity-bytes <n> [--spool] [--max-release-records <n>]] [--json]
 camusctl dump    <root> --stream <id> [--after <record-id-hex>] [--limit <n>] [--include-bytes] [--json]
-camusctl purge   <root> --stream <id> (--records <n> | --bytes <n> | --all) [--json]
+camusctl purge   <root> --stream <id> (--records <n> | --bytes <n> | --all) [--capacity-bytes <n> [--spool] [--max-release-records <n>]] [--json]
 ```
 
 `inspect`, `verify`, and `dump` open artifacts strictly read-only (`O_RDONLY`

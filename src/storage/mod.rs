@@ -322,10 +322,14 @@ pub(crate) struct Storage {
 
 impl Storage {
     pub(crate) fn open(config: Config) -> Result<Self> {
-        Self::open_inner(config, true)
+        Self::open_inner(config, true, true)
     }
 
-    pub(crate) fn open_existing_for_ops(root: &Path) -> Result<Self> {
+    pub(crate) fn open_existing_for_ops_with_config(
+        config: Config,
+        validate_on_open: bool,
+    ) -> Result<Self> {
+        let root = &config.root;
         if !root.exists() {
             return Err(Error::io(
                 "open storage root",
@@ -349,10 +353,10 @@ impl Storage {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "ROOT file does not exist"),
             ));
         }
-        Self::open_inner(Config::new(root, Capacity::Unbounded), false)
+        Self::open_inner(config, false, validate_on_open)
     }
 
-    fn open_inner(config: Config, allow_create: bool) -> Result<Self> {
+    fn open_inner(config: Config, allow_create: bool, validate_on_open: bool) -> Result<Self> {
         let started = Instant::now();
         config.validate()?;
         if allow_create {
@@ -379,10 +383,16 @@ impl Storage {
         )?;
         storage.actual_file_bytes = storage.calculate_actual_file_bytes_from_disk()?;
         storage.recovery.elapsed = started.elapsed();
-        storage.validate_capacity()?;
+        if validate_on_open {
+            storage.validate_capacity()?;
+        }
         storage.sync_published_stats()?;
         storage.state_changed = false;
         Ok(storage)
+    }
+
+    pub(crate) fn ensure_within_configured_capacity(&self) -> Result<()> {
+        self.validate_capacity()
     }
 
     pub(crate) const fn recovery(&self) -> RecoveryStats {
@@ -618,14 +628,17 @@ impl Storage {
             control
                 .manifest
                 .append_group(&[body], DurabilityOutcome::Unknown)?;
-            control.live_segments.insert(
-                footer.segment_id,
-                manifest::ControlSegment {
+            control
+                .live_segments
+                .entry(footer.segment_id)
+                .and_modify(|segment| {
+                    segment.lifecycle = SegmentLifecycle::Sealed(*footer);
+                })
+                .or_insert(manifest::ControlSegment {
                     lifecycle: SegmentLifecycle::Sealed(*footer),
                     checkpoint_record_count: None,
                     checkpoint_releases: None,
-                },
-            );
+                });
         }
 
         let recovery = RecoveryStats {
@@ -1196,6 +1209,259 @@ impl Storage {
             self.sync_published_stats()?;
         }
         Ok(total_report)
+    }
+
+    pub(crate) fn preflight_purge_capacity(
+        &self,
+        stream_id: StreamId,
+        max_records: Option<u64>,
+        min_encoded_bytes: Option<u64>,
+    ) -> Result<()> {
+        let Capacity::Bounded { total_bytes, .. } = self.config.capacity else {
+            return Ok(());
+        };
+
+        let mut release_batches = Vec::<Vec<u64>>::new();
+        let mut selected_pointers = Vec::<RecordPointer>::new();
+        {
+            let published = self
+                .published
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(stream) = published.streams.get(&stream_id) {
+                if let Some(record_cap) = max_records {
+                    if record_cap > 0 {
+                        let batch_max = self.config.max_release_records.min(4_096);
+                        let mut iter = stream.pending.iter();
+                        let mut remaining = record_cap;
+                        while remaining > 0 {
+                            let take_n = usize::try_from(remaining)
+                                .unwrap_or(usize::MAX)
+                                .min(batch_max);
+                            let mut seqs = Vec::new();
+                            for (&seq, &ptr) in iter.by_ref().take(take_n) {
+                                seqs.push(seq);
+                                selected_pointers.push(ptr);
+                            }
+                            if seqs.is_empty() {
+                                break;
+                            }
+                            remaining -= seqs.len() as u64;
+                            release_batches.push(seqs);
+                        }
+                    }
+                } else if let Some(target_bytes) = min_encoded_bytes {
+                    if target_bytes > 0 {
+                        let mut iter = stream.pending.iter();
+                        let mut accumulated = 0_u64;
+                        while accumulated < target_bytes {
+                            let remaining_bytes = target_bytes - accumulated;
+                            let mut seqs = Vec::new();
+                            let mut batch_bytes = 0_u64;
+                            for (&seq, &ptr) in iter.by_ref().take(self.config.max_release_records)
+                            {
+                                let seg =
+                                    published.segments.get(&ptr.segment_id).ok_or_else(|| {
+                                        Error::corruption(
+                                            &self.segments_directory,
+                                            0,
+                                            "pending index points to missing segment",
+                                        )
+                                    })?;
+                                let rec =
+                                    seg.records.get(ptr.ordinal).copied().ok_or_else(|| {
+                                        Error::corruption(
+                                            &seg.path,
+                                            0,
+                                            "pending index points outside segment records",
+                                        )
+                                    })?;
+                                batch_bytes =
+                                    batch_bytes.saturating_add(rec.encoded_bytes(&seg.path)?);
+                                seqs.push(seq);
+                                selected_pointers.push(ptr);
+                                if batch_bytes >= remaining_bytes {
+                                    break;
+                                }
+                            }
+                            if seqs.is_empty() {
+                                break;
+                            }
+                            accumulated = accumulated.saturating_add(batch_bytes);
+                            release_batches.push(seqs);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut sim_released = self
+            .segments
+            .iter()
+            .map(|(&seg_id, seg)| (seg_id, seg.released.clone()))
+            .collect::<BTreeMap<_, _>>();
+        for ptr in selected_pointers {
+            if let Some(flags) = sim_released.get_mut(&ptr.segment_id) {
+                if let Some(slot) = flags.get_mut(ptr.ordinal) {
+                    *slot = true;
+                }
+            }
+        }
+
+        let mut surviving_ids = BTreeSet::new();
+        let mut reclaimed_ids = Vec::new();
+        for (&seg_id, flags) in &sim_released {
+            if flags.iter().any(|&released| !released) {
+                surviving_ids.insert(seg_id);
+            } else {
+                reclaimed_ids.push(seg_id);
+            }
+        }
+
+        let stream_count = u64::try_from(self.streams.len())
+            .map_err(|_| Error::invalid_config("stream count does not fit u64"))?;
+        let mut checkpoint_reserve = CHECKPOINT_HEADER_LEN
+            .checked_add(24)
+            .and_then(|bytes| bytes.checked_add(stream_count.checked_mul(16)?))
+            .ok_or_else(|| Error::invalid_config("checkpoint reserve overflow"))?;
+        let mut largest_segment_streams = 0_u64;
+        let mut surviving_segment_bytes = 0_u64;
+        let mut checkpoint_segments = BTreeMap::new();
+
+        for &seg_id in &surviving_ids {
+            let segment = &self.segments[&seg_id];
+            let records = u64::try_from(segment.record_count())
+                .map_err(|_| Error::invalid_config("record count does not fit u64"))?;
+            let bitmap_bytes = records
+                .div_ceil(64)
+                .checked_mul(8)
+                .ok_or_else(|| Error::invalid_config("checkpoint bitmap reserve overflow"))?;
+            checkpoint_reserve = checkpoint_reserve
+                .checked_add(72)
+                .and_then(|bytes| bytes.checked_add(bitmap_bytes))
+                .ok_or_else(|| Error::invalid_config("checkpoint reserve overflow"))?;
+            largest_segment_streams = largest_segment_streams.max(
+                u64::try_from(segment.unique_stream_count())
+                    .map_err(|_| Error::invalid_config("segment stream count does not fit u64"))?,
+            );
+            surviving_segment_bytes = surviving_segment_bytes
+                .checked_add(segment.file_len)
+                .ok_or_else(|| Error::invalid_config("segment byte projection overflow"))?;
+            checkpoint_segments.insert(
+                seg_id,
+                CheckpointSegment {
+                    lifecycle: segment
+                        .footer
+                        .map_or(SegmentLifecycle::Active, SegmentLifecycle::Sealed),
+                    record_count: records,
+                    releases: ReleaseEncoding::from_flags(&sim_released[&seg_id]),
+                },
+            );
+        }
+
+        let surviving_active = self
+            .active_segment
+            .filter(|seg_id| surviving_ids.contains(seg_id));
+        let manifest_reserve = self.largest_manifest_group(largest_segment_streams)?;
+        let projected_headroom = checkpoint_reserve
+            .checked_add(manifest_reserve)
+            .and_then(|bytes| {
+                bytes.checked_add(if surviving_active.is_some() {
+                    SEGMENT_FOOTER_LEN
+                } else {
+                    0
+                })
+            })
+            .ok_or_else(|| Error::invalid_config("maintenance headroom overflow"))?;
+
+        let stream_highwaters = self
+            .streams
+            .iter()
+            .filter_map(|(id, state)| state.highwater.map(|hw| (*id, hw)))
+            .collect();
+        let compacted_checkpoint = checkpoint_from_state(
+            self.root_id,
+            self.manifest.last_seq,
+            self.next_segment_id,
+            stream_highwaters,
+            checkpoint_segments,
+        );
+        let compacted_chk_bytes = u64::try_from(
+            compacted_checkpoint
+                .encode()
+                .map_err(|error| {
+                    Error::corruption(self.config.root.join(CHECKPOINT_FILE), 0, error.to_string())
+                })?
+                .len(),
+        )
+        .map_err(|_| Error::invalid_config("checkpoint length does not fit u64"))?;
+        let compacted_control_bytes = compacted_chk_bytes
+            .checked_add(MANIFEST_LOG_HEADER_LEN)
+            .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
+
+        let final_control_bytes = if surviving_ids.is_empty() && !reclaimed_ids.is_empty() {
+            compacted_control_bytes
+        } else {
+            let mut uncompacted = self.manifest.control_file_len()?;
+            for seqs in &release_batches {
+                let ranges = coalesce_sequences(seqs);
+                let range_bytes = u64::try_from(ranges.len())
+                    .map_err(|_| Error::invalid_config("range count does not fit u64"))?
+                    .checked_mul(16)
+                    .ok_or_else(|| Error::invalid_config("release frame projection overflow"))?;
+                let frame_bytes = MANIFEST_FRAME_HEADER_LEN
+                    .checked_add(24)
+                    .and_then(|bytes| bytes.checked_add(range_bytes))
+                    .ok_or_else(|| Error::invalid_config("release frame projection overflow"))?;
+                uncompacted = uncompacted
+                    .checked_add(frame_bytes)
+                    .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
+            }
+            if let Some(active) = self.active_segment {
+                if !surviving_ids.contains(&active) {
+                    uncompacted = uncompacted
+                        .checked_add(80)
+                        .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
+                }
+            }
+            let mut persisted_hw = self
+                .streams
+                .iter()
+                .filter_map(|(id, state)| state.persisted_highwater.map(|hw| (*id, hw)))
+                .collect::<BTreeMap<_, _>>();
+            for seg_id in &reclaimed_ids {
+                let removal = self.removal_body(*seg_id, &persisted_hw);
+                for hw in &removal.highwaters {
+                    persisted_hw.insert(hw.stream_id, hw.sequence);
+                }
+                let hw_bytes = u64::try_from(removal.highwaters.len())
+                    .map_err(|_| Error::invalid_config("highwater count does not fit u64"))?
+                    .checked_mul(16)
+                    .ok_or_else(|| Error::invalid_config("removal frame projection overflow"))?;
+                let frame_bytes = 64_u64
+                    .checked_add(hw_bytes)
+                    .ok_or_else(|| Error::invalid_config("removal frame projection overflow"))?;
+                uncompacted = uncompacted
+                    .checked_add(frame_bytes)
+                    .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
+            }
+            uncompacted.min(compacted_control_bytes)
+        };
+
+        let projected_actual = ROOT_SUPERBLOCK_LEN
+            .checked_add(final_control_bytes)
+            .and_then(|bytes| bytes.checked_add(surviving_segment_bytes))
+            .ok_or_else(|| Error::invalid_config("root byte projection overflow"))?;
+        let needed_bytes = projected_actual
+            .checked_add(projected_headroom)
+            .ok_or_else(|| Error::invalid_config("capacity projection overflow"))?;
+        if needed_bytes > total_bytes {
+            return Err(Error::ExceedsCapacity {
+                needed_bytes,
+                total_bytes,
+            });
+        }
+        Ok(())
     }
 
     pub(crate) fn evict_stream_oldest(
@@ -2841,14 +3107,17 @@ impl ReadonlyRoot {
 
         missing_seals.sort_by_key(|footer| footer.segment_id);
         for footer in &missing_seals {
-            control.live_segments.insert(
-                footer.segment_id,
-                manifest::ControlSegment {
+            control
+                .live_segments
+                .entry(footer.segment_id)
+                .and_modify(|segment| {
+                    segment.lifecycle = SegmentLifecycle::Sealed(*footer);
+                })
+                .or_insert(manifest::ControlSegment {
                     lifecycle: SegmentLifecycle::Sealed(*footer),
                     checkpoint_record_count: None,
                     checkpoint_releases: None,
-                },
-            );
+                });
         }
 
         let manifest_path = root.join(MANIFEST_LOG_FILE);
@@ -3714,6 +3983,72 @@ mod tests {
             storage.read(stream_id, ReadLimits::new(4, 256)),
             Err(Error::Corruption { offset, .. }) if offset == payload_offset
         ));
+    }
+
+    #[test]
+    fn checkpointed_active_segment_with_unpublished_seal_recovers_in_inspect_and_open() {
+        let directory = TempDir::new().unwrap();
+        let stream_id = StreamId::new(73);
+        let kept_id = {
+            let mut storage = Storage::open(config(&directory)).unwrap();
+            let ids = storage
+                .append_group(vec![AppendUnit {
+                    stream_id,
+                    records: vec![
+                        Record::new(Bytes::from_static(b"released-before-checkpoint")),
+                        Record::new(Bytes::from_static(b"survives-unpublished-seal")),
+                    ],
+                }])
+                .unwrap()
+                .remove(0);
+            storage
+                .release_group(vec![ReleaseUnit {
+                    stream_id,
+                    ids: vec![ids[0]],
+                }])
+                .unwrap();
+            storage.compact_manifest().unwrap();
+            let active = storage.active_segment.unwrap();
+            storage
+                .segments
+                .get_mut(&active)
+                .unwrap()
+                .seal_data()
+                .unwrap();
+            ids[1]
+        };
+
+        let inspection = crate::ops::inspect(directory.path()).unwrap();
+        assert_eq!(inspection.pending_repairs.unpublished_segment_seals, 1);
+        assert_eq!(inspection.pending_records, 1);
+        assert_eq!(inspection.segments.len(), 1);
+        assert_eq!(inspection.segments[0].unreleased_records, 1);
+        assert_eq!(inspection.segments[0].pinning_streams, vec![stream_id]);
+
+        let verify_report =
+            crate::ops::verify(directory.path(), crate::ops::VerifyLevel::Full).unwrap();
+        assert_eq!(verify_report.records_verified, 2);
+        assert_eq!(verify_report.payload_records_verified, 2);
+
+        let dumped =
+            crate::ops::dump_stream(directory.path(), stream_id, None, ReadLimits::new(4, 1024))
+                .unwrap();
+        assert_eq!(dumped.len(), 1);
+        assert_eq!(dumped[0].id, kept_id);
+
+        let recovered = Storage::open(config(&directory)).unwrap();
+        assert_eq!(recovered.recovery_stats().completed_segment_seals, 1);
+        assert_eq!(recovered.stream_stats(stream_id).pending_records, 1);
+        let snapshot = recovered
+            .read(stream_id, ReadLimits::new(4, 1024))
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].id, kept_id);
+        assert_eq!(
+            snapshot[0].payload,
+            Bytes::from_static(b"survives-unpublished-seal")
+        );
     }
 
     #[test]

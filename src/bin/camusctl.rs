@@ -5,7 +5,7 @@ use camus::ops::{
     self, CompactMode, PendingRepairs, PurgeReport, PurgeTarget, RepairOptions, RepairReport,
     RootInspection, VerifyLevel, VerifyReport,
 };
-use camus::{Error, ErrorKind, ReadLimits, RecordId, StreamId};
+use camus::{Capacity, Config, Error, ErrorKind, FullPolicy, ReadLimits, RecordId, StreamId};
 use std::env;
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -70,7 +70,7 @@ enum Command {
         json: bool,
     },
     Repair {
-        root: PathBuf,
+        config: Config,
         options: RepairOptions,
         json: bool,
     },
@@ -83,7 +83,7 @@ enum Command {
         json: bool,
     },
     Purge {
-        root: PathBuf,
+        config: Config,
         stream_id: StreamId,
         target: PurgeTarget,
         json: bool,
@@ -119,12 +119,12 @@ fn run(args: Vec<OsString>) -> Result<String, CliFailure> {
             })
         }
         Command::Repair {
-            root,
+            config,
             options,
             json,
         } => {
-            let report =
-                ops::repair(root, options).map_err(|error| CliFailure::Camus { error, json })?;
+            let report = ops::repair_with_config(config, options)
+                .map_err(|error| CliFailure::Camus { error, json })?;
             Ok(if json {
                 format_repair_json(&report)
             } else {
@@ -148,12 +148,12 @@ fn run(args: Vec<OsString>) -> Result<String, CliFailure> {
             })
         }
         Command::Purge {
-            root,
+            config,
             stream_id,
             target,
             json,
         } => {
-            let report = ops::purge_stream(root, stream_id, target)
+            let report = ops::purge_stream_with_config(config, stream_id, target)
                 .map_err(|error| CliFailure::Camus { error, json })?;
             Ok(if json {
                 format_purge_json(&report)
@@ -243,31 +243,79 @@ fn set_verify_level(slot: &mut Option<VerifyLevel>, next: VerifyLevel) -> Result
     Ok(())
 }
 
+#[derive(Default)]
+struct CapacityCliFlags {
+    capacity_bytes: Option<u64>,
+    spool: bool,
+    max_release_records: Option<usize>,
+}
+
+impl CapacityCliFlags {
+    fn build_config(self, root: PathBuf) -> Result<Config, CliFailure> {
+        if self.spool && self.capacity_bytes.is_none() {
+            return Err(CliFailure::Usage(
+                "`--spool` requires `--capacity-bytes <n>`".to_string(),
+            ));
+        }
+        let mut cfg = match (self.capacity_bytes, self.spool) {
+            (Some(total_bytes), true) => Config::spool(root, total_bytes, FullPolicy::RejectNew),
+            (Some(total_bytes), false) => Config::new(
+                root,
+                Capacity::Bounded {
+                    total_bytes,
+                    when_full: FullPolicy::RejectNew,
+                },
+            ),
+            (None, _) => Config::new(root, Capacity::Unbounded),
+        };
+        if let Some(max_release_records) = self.max_release_records {
+            cfg = cfg.with_max_release_records(max_release_records);
+        }
+        Ok(cfg)
+    }
+}
+
 fn parse_repair(args: &[OsString]) -> Result<Command, CliFailure> {
     let mut root = None;
     let mut reclaim = true;
     let mut compact = None;
+    let mut cap = CapacityCliFlags::default();
     let mut json = false;
-    for arg in args {
-        match arg.to_str() {
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].to_str() {
             Some("-h" | "--help") => return Err(CliFailure::Help(usage_text())),
             Some("--json") => json = true,
             Some("--no-reclaim") => reclaim = false,
             Some("--no-compact") => set_compact_mode(&mut compact, CompactMode::None)?,
             Some("--force-compact") => set_compact_mode(&mut compact, CompactMode::Force)?,
+            Some("--spool") => cap.spool = true,
+            Some("--capacity-bytes") => {
+                index += 1;
+                cap.capacity_bytes = Some(parse_u64_arg(args, index, "--capacity-bytes")?);
+            }
+            Some("--max-release-records") => {
+                index += 1;
+                let parsed = parse_u64_arg(args, index, "--max-release-records")?;
+                cap.max_release_records = Some(usize::try_from(parsed).map_err(|_| {
+                    CliFailure::Usage("`--max-release-records` does not fit usize".to_string())
+                })?);
+            }
             Some(flag) if flag.starts_with('-') => {
                 return Err(CliFailure::Usage(format!(
                     "unknown flag `{flag}` for `repair`"
                 )));
             }
-            _ => set_root(&mut root, arg)?,
+            _ => set_root(&mut root, &args[index])?,
         }
+        index += 1;
     }
     let options = RepairOptions::new()
         .with_reclaim(reclaim)
         .with_compact_manifest(compact.unwrap_or(CompactMode::ShrinkOnly));
+    let config = cap.build_config(require_root(root)?)?;
     Ok(Command::Repair {
-        root: require_root(root)?,
+        config,
         options,
         json,
     })
@@ -349,6 +397,7 @@ fn parse_purge(args: &[OsString]) -> Result<Command, CliFailure> {
     let mut root = None;
     let mut stream_id = None;
     let mut target = None;
+    let mut cap = CapacityCliFlags::default();
     let mut json = false;
 
     let mut index = 0;
@@ -356,6 +405,18 @@ fn parse_purge(args: &[OsString]) -> Result<Command, CliFailure> {
         match args[index].to_str() {
             Some("-h" | "--help") => return Err(CliFailure::Help(usage_text())),
             Some("--json") => json = true,
+            Some("--spool") => cap.spool = true,
+            Some("--capacity-bytes") => {
+                index += 1;
+                cap.capacity_bytes = Some(parse_u64_arg(args, index, "--capacity-bytes")?);
+            }
+            Some("--max-release-records") => {
+                index += 1;
+                let parsed = parse_u64_arg(args, index, "--max-release-records")?;
+                cap.max_release_records = Some(usize::try_from(parsed).map_err(|_| {
+                    CliFailure::Usage("`--max-release-records` does not fit usize".to_string())
+                })?);
+            }
             Some("--stream") => {
                 index += 1;
                 stream_id = Some(StreamId::new(parse_u64_arg(args, index, "--stream")?));
@@ -389,8 +450,9 @@ fn parse_purge(args: &[OsString]) -> Result<Command, CliFailure> {
                 .to_string(),
         )
     })?;
+    let config = cap.build_config(require_root(root)?)?;
     Ok(Command::Purge {
-        root: require_root(root)?,
+        config,
         stream_id,
         target,
         json,
@@ -444,9 +506,9 @@ fn usage_text() -> String {
         "Usage:\n",
         "  camusctl inspect <root> [--json]\n",
         "  camusctl verify  <root> [--full | --pending-only | --metadata-only] [--json]\n",
-        "  camusctl repair  <root> [--no-reclaim] [--no-compact | --force-compact] [--json]\n",
+        "  camusctl repair  <root> [--no-reclaim] [--no-compact | --force-compact] [--capacity-bytes <n> [--spool] [--max-release-records <n>]] [--json]\n",
         "  camusctl dump    <root> --stream <id> [--after <record-id-hex>] [--limit <n>] [--max-bytes <n>] [--include-bytes] [--json]\n",
-        "  camusctl purge   <root> --stream <id> (--records <n> | --bytes <n> | --all) [--json]\n",
+        "  camusctl purge   <root> --stream <id> (--records <n> | --bytes <n> | --all) [--capacity-bytes <n> [--spool] [--max-release-records <n>]] [--json]\n",
         "\n",
         "Exit codes:\n",
         "  0  Success\n",
@@ -917,6 +979,16 @@ fn format_purge_human(report: &PurgeReport) -> String {
     );
     let _ = writeln!(
         out,
+        "actual_file_bytes_after:        {}",
+        report.actual_file_bytes_after
+    );
+    let _ = writeln!(
+        out,
+        "live_segments_after:            {}",
+        report.live_segments_after
+    );
+    let _ = writeln!(
+        out,
         "remaining_pending_records:      {}",
         report.remaining_pending_records
     );
@@ -940,6 +1012,8 @@ fn format_purge_json(report: &PurgeReport) -> String {
             ",\"reclaimed_segments\":{}",
             ",\"reclaimed_bytes\":{}",
             ",\"manifest_compacted\":{}",
+            ",\"actual_file_bytes_after\":{}",
+            ",\"live_segments_after\":{}",
             ",\"remaining_pending_records\":{}",
             ",\"remaining_pending_payload_bytes\":{}}}\n"
         ),
@@ -951,6 +1025,8 @@ fn format_purge_json(report: &PurgeReport) -> String {
         report.reclaimed.segments,
         report.reclaimed.bytes,
         report.manifest_compacted,
+        report.actual_file_bytes_after,
+        report.live_segments_after,
         report.remaining_pending_records,
         report.remaining_pending_payload_bytes,
     )

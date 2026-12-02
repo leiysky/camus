@@ -400,6 +400,131 @@ fn mutating_ops_never_initialize_an_empty_or_missing_directory() {
     let _ = (&[][..]).read(&mut _buf);
 }
 
+#[tokio::test]
+async fn bounded_purge_preflights_partial_release_and_allows_reclaiming_purge() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let stream_id = StreamId::new(1);
+
+    let (first_id, second_id) = {
+        let setup_cfg = Config::new(root, Capacity::Unbounded)
+            .with_max_epoch_bytes(256)
+            .with_segment_bytes(512)
+            .with_max_release_records(1)
+            .with_max_commit_bytes(256);
+        let log = Log::open(setup_cfg).await.unwrap();
+        let ids = log
+            .stream(stream_id)
+            .append_batch(vec![
+                Record::new(Bytes::from_static(b"a")),
+                Record::new(Bytes::from_static(b"b")),
+            ])
+            .await
+            .unwrap();
+        log.shutdown().await.unwrap();
+        (ids[0], ids[1])
+    };
+
+    let tight_cfg = || {
+        Config::new(
+            root,
+            Capacity::Bounded {
+                total_bytes: 922,
+                when_full: camus::FullPolicy::RejectNew,
+            },
+        )
+        .with_max_epoch_bytes(256)
+        .with_segment_bytes(512)
+        .with_max_release_records(1)
+        .with_max_commit_bytes(256)
+    };
+
+    {
+        let reopened = Log::open(tight_cfg()).await.unwrap();
+        let storage = reopened.stats().storage;
+        assert_eq!(storage.actual_file_bytes, 378);
+        assert_eq!(storage.maintenance_headroom_bytes, 544);
+        reopened.shutdown().await.unwrap();
+    }
+
+    let manifest_before = fs::read(root.join("MANIFEST.log")).unwrap();
+
+    let err = ops::purge_stream_with_config(tight_cfg(), stream_id, PurgeTarget::OldestRecords(1))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::ExceedsCapacity {
+            needed_bytes: 1_010,
+            total_bytes: 922
+        }
+    ));
+    assert_eq!(
+        fs::read(root.join("MANIFEST.log")).unwrap(),
+        manifest_before
+    );
+
+    let cli_partial = Command::new(bin())
+        .arg("purge")
+        .arg(root)
+        .args([
+            "--stream",
+            "1",
+            "--records",
+            "1",
+            "--capacity-bytes",
+            "922",
+            "--max-release-records",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cli_partial.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&cli_partial.stderr)
+        .contains("\"error_kind\":\"exceeds_capacity\""));
+    assert_eq!(
+        fs::read(root.join("MANIFEST.log")).unwrap(),
+        manifest_before
+    );
+
+    {
+        let reopened = Log::open(tight_cfg()).await.unwrap();
+        let snapshot = reopened
+            .stream(stream_id)
+            .read(ReadLimits::new(4, 64))
+            .await
+            .unwrap();
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[0].id, first_id);
+        assert_eq!(snapshot[1].id, second_id);
+        reopened.shutdown().await.unwrap();
+    }
+
+    let cli_all = Command::new(bin())
+        .arg("purge")
+        .arg(root)
+        .args([
+            "--stream",
+            "1",
+            "--all",
+            "--capacity-bytes",
+            "922",
+            "--max-release-records",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cli_all.status.code(), Some(0));
+    let out = String::from_utf8(cli_all.stdout).unwrap();
+    assert!(out.contains("\"purged_records\":2"));
+    assert!(out.contains("\"reclaimed_segments\":1"));
+
+    let reopened = Log::open(tight_cfg()).await.unwrap();
+    assert_eq!(reopened.stream(stream_id).stats().pending_records, 0);
+    reopened.shutdown().await.unwrap();
+}
+
 const SIGKILL_ROOT_ENV: &str = "CAMUS_SIGKILL_PIPELINE_ROOT";
 
 #[tokio::test]
@@ -445,7 +570,7 @@ async fn sigkill_during_pipelined_cursor_reads_and_releases_recovers_without_los
         .map(|s| ops::parse_record_id(s).unwrap())
         .collect::<Vec<_>>();
 
-    // Deliver hard SIGKILL while child's reactor and background writer are still active.
+    // Deliver hard SIGKILL while child's concurrent append, read_after, and release tasks are active.
     child.kill().unwrap();
     let status = child.wait().unwrap();
     assert!(!status.success());
@@ -483,12 +608,16 @@ async fn sigkill_during_pipelined_cursor_reads_and_releases_recovers_without_los
 
 #[tokio::test]
 async fn sigkill_pipelined_child_helper() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
     let Some(root_os) = std::env::var_os(SIGKILL_ROOT_ENV) else {
         return;
     };
     let root = Path::new(&root_os);
     let log = Log::open(sigkill_test_config(root)).await.unwrap();
     let stream = log.stream(StreamId::new(77));
+    let churn_stream = log.stream(StreamId::new(78));
 
     let mut ids = Vec::new();
     for idx in 0_u8..6 {
@@ -514,8 +643,63 @@ async fn sigkill_pipelined_child_helper() {
         .unwrap();
     let released = vec![second_batch[0].id, second_batch[1].id];
     stream.release(released.clone()).await.unwrap();
-
     let unacked = [ids[0], ids[1], ids[4], ids[5]];
+
+    // Launch concurrent append, cursor-read, and release loops on `churn_stream` (sharing the
+    // physical segments & manifest with `stream`) and wait until all three loops are actively
+    // executing before signaling READY so SIGKILL lands mid-flight across all three operations.
+    let append_progress = Arc::new(AtomicU64::new(0));
+    let read_progress = Arc::new(AtomicU64::new(0));
+    let release_progress = Arc::new(AtomicU64::new(0));
+
+    let writer_stream = churn_stream.clone();
+    let writer_progress = append_progress.clone();
+    tokio::spawn(async move {
+        let mut seq = 0_u64;
+        loop {
+            if writer_stream
+                .append(Record::new(Bytes::from(vec![(seq & 0xff) as u8; 180])))
+                .await
+                .is_ok()
+            {
+                writer_progress.fetch_add(1, Ordering::Release);
+            }
+            seq += 1;
+        }
+    });
+
+    let reader_stream = churn_stream.clone();
+    let releaser_stream = churn_stream;
+    let r_progress = read_progress.clone();
+    let rel_progress = release_progress.clone();
+    tokio::spawn(async move {
+        let mut cursor = None;
+        loop {
+            if let Ok(batch) = reader_stream
+                .read_after(cursor, ReadLimits::new(2, 4096))
+                .await
+            {
+                cursor = batch.last().map(|rec| rec.id);
+                r_progress.fetch_add(1, Ordering::Release);
+                let to_release = vec![batch[0].id];
+                let rs = releaser_stream.clone();
+                let rp = rel_progress.clone();
+                tokio::spawn(async move {
+                    if rs.release(to_release).await.is_ok() {
+                        rp.fetch_add(1, Ordering::Release);
+                    }
+                });
+            }
+        }
+    });
+
+    while append_progress.load(Ordering::Acquire) < 4
+        || read_progress.load(Ordering::Acquire) < 4
+        || release_progress.load(Ordering::Acquire) < 4
+    {
+        tokio::task::yield_now().await;
+    }
+
     println!(
         "READY:{};{}",
         released
@@ -531,7 +715,6 @@ async fn sigkill_pipelined_child_helper() {
     );
     std::io::stdout().flush().unwrap();
 
-    // Keep writing continuously until parent sends SIGKILL.
     let mut extra = 0_u64;
     loop {
         let _ = stream
