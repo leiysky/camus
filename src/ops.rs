@@ -20,8 +20,7 @@ use crate::config::{Capacity, Config};
 use crate::error::{Error, Result};
 use crate::model::{EvictReport, ReadLimits, ReclaimReport, RecordId, RecoveryStats, StreamId};
 use crate::storage::{
-    read_records_from_file, verify_record_checksums_streaming, ReadonlyRoot, ReclaimKind, Storage,
-    StoredRecord,
+    read_records_from_file, verify_record_checksums_streaming, ReadonlyRoot, Storage, StoredRecord,
 };
 use bytes::Bytes;
 use std::collections::BTreeSet;
@@ -353,7 +352,7 @@ pub struct PurgeReport {
     pub purged: EvictReport,
     /// Segments and bytes reclaimed immediately after purging.
     pub reclaimed: ReclaimReport,
-    /// Whether `MANIFEST.log` was compacted after reclamation.
+    /// Whether `MANIFEST.log` was compacted into `MANIFEST.chk` during the purge.
     pub manifest_compacted: bool,
     /// Canonical root file bytes remaining after purging and reclamation.
     pub actual_file_bytes_after: u64,
@@ -575,36 +574,23 @@ pub fn repair(root: impl AsRef<Path>, options: RepairOptions) -> Result<RepairRe
     repair_with_config(Config::new(root.as_ref(), Capacity::Unbounded), options)
 }
 
-/// Runs [`repair`] and preflights that the resulting post-reclamation,
-/// post-compaction root satisfies `config`'s capacity and maintenance-headroom
-/// bounds before replacing control artifacts.
+/// Runs [`repair`] after planning and preflighting that peak coexisting file
+/// bytes (including temporary checkpoint rewrites and segments awaiting unlink)
+/// and every intermediate crash/restart boundary satisfy `config`'s capacity
+/// and maintenance-headroom bounds before mutating maintenance state.
 pub fn repair_with_config(config: Config, options: RepairOptions) -> Result<RepairReport> {
     let mut storage = Storage::open_existing_for_ops_with_config(config, false)?;
-    let projected =
-        storage.preflight_ops_maintenance(None, options.reclaim, options.compact_manifest)?;
+    let plan = storage.plan_ops_maintenance(None, options.reclaim, options.compact_manifest)?;
     let root_id_hex = storage.root_id().to_hex();
     let recovery = storage.recovery();
     let before = storage.storage_stats()?;
-    let reclaimed = if options.reclaim {
-        storage.reclaim(ReclaimKind::Explicit)?
-    } else {
-        ReclaimReport::default()
-    };
-    let manifest_compacted = match options.compact_manifest {
-        CompactMode::None => false,
-        CompactMode::ShrinkOnly => storage.compact_manifest_for_ops(false)?,
-        CompactMode::Force => storage.compact_manifest_for_ops(true)?,
-    };
-    storage.ensure_within_configured_capacity()?;
-    #[cfg(debug_assertions)]
-    debug_assert_eq!(storage.current_bounded_weight()?, projected);
-    let _ = projected;
+    let execution = storage.execute_ops_plan(plan)?;
     let after = storage.storage_stats()?;
     Ok(RepairReport {
         root_id_hex,
         recovery,
-        reclaimed,
-        manifest_compacted,
+        reclaimed: execution.reclaimed,
+        manifest_compacted: execution.manifest_compacted,
         actual_file_bytes_before_maintenance: before.actual_file_bytes,
         actual_file_bytes_after: after.actual_file_bytes,
         live_segments_after: after.live_segments,
@@ -633,13 +619,17 @@ pub fn purge_stream(
     )
 }
 
-/// Durably drops oldest pending records on `stream_id` after preflighting that
-/// the post-purge, post-reclamation state fits `config`'s capacity and
+/// Durably drops oldest pending records on `stream_id` after planning an
+/// execution schedule whose peak coexisting file bytes and intermediate
+/// crash/restart boundaries stay reopenable within `config`'s capacity and
 /// maintenance headroom.
 ///
-/// When `config` uses [`Capacity::Bounded`] and the requested purge would leave
-/// the root unable to reopen within `total_bytes`, returns
-/// [`Error::ExceedsCapacity`] before writing any manifest frame to disk.
+/// Segments whose remaining unreleased records all belong to the selected purge
+/// are retired directly via `SegmentRemoved` (or `[SegmentSealed,
+/// SegmentRemoved]` on an active segment). Multi-batch partial-segment purges
+/// schedule bounded `MANIFEST` compactions as needed. If no execution schedule
+/// fits `total_bytes`, returns [`Error::ExceedsCapacity`] reporting the minimum
+/// working capacity needed before writing any purge mutation to disk.
 pub fn purge_stream_with_config(
     config: Config,
     stream_id: StreamId,
@@ -651,30 +641,17 @@ pub fn purge_stream_with_config(
         PurgeTarget::OldestEncodedBytes(bytes) => (stream_id, None, Some(bytes)),
         PurgeTarget::All => (stream_id, Some(u64::MAX), None),
     };
-    let projected =
-        storage.preflight_ops_maintenance(Some(purge_spec), true, CompactMode::ShrinkOnly)?;
+    let plan = storage.plan_ops_maintenance(Some(purge_spec), true, CompactMode::ShrinkOnly)?;
     let root_id_hex = storage.root_id().to_hex();
-    let purged = match target {
-        PurgeTarget::OldestRecords(count) => {
-            storage.purge_stream_oldest_records(stream_id, count)?
-        }
-        PurgeTarget::OldestEncodedBytes(bytes) => storage.evict_stream_oldest(stream_id, bytes)?,
-        PurgeTarget::All => storage.purge_stream_oldest_records(stream_id, u64::MAX)?,
-    };
-    let reclaimed = storage.reclaim(ReclaimKind::Explicit)?;
-    let manifest_compacted = storage.compact_manifest_for_ops(false)?;
-    storage.ensure_within_configured_capacity()?;
-    #[cfg(debug_assertions)]
-    debug_assert_eq!(storage.current_bounded_weight()?, projected);
-    let _ = projected;
+    let execution = storage.execute_ops_plan(plan)?;
     let after = storage.storage_stats()?;
     let remaining = storage.stream_stats_snapshot(stream_id);
     Ok(PurgeReport {
         root_id_hex,
         stream_id,
-        purged,
-        reclaimed,
-        manifest_compacted,
+        purged: execution.purged,
+        reclaimed: execution.reclaimed,
+        manifest_compacted: execution.manifest_compacted,
         actual_file_bytes_after: after.actual_file_bytes,
         live_segments_after: after.live_segments,
         remaining_pending_records: remaining.pending_records,

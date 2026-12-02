@@ -655,6 +655,21 @@ impl Manifest {
                 error,
             ));
         }
+        #[cfg(test)]
+        if frames.len() >= 2
+            && std::env::var(crate::test_crash::POINT_ENV).as_deref()
+                == Ok("manifest.partial_second_frame")
+        {
+            self.file
+                .write_all(&frames[0])
+                .and_then(|()| {
+                    self.file
+                        .write_all(&frames[1][..frames[1].len().div_ceil(2)])
+                })
+                .and_then(|()| self.file.sync_data())
+                .map_err(|error| Error::io("write manifest frame", &self.path, outcome, error))?;
+            crate::test_crash::hit("manifest.partial_second_frame");
+        }
         if let [frame] = frames.as_slice() {
             self.file
                 .write_all(frame)

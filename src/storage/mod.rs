@@ -93,6 +93,51 @@ pub(crate) struct RecordPointer {
     pub(crate) ordinal: usize,
 }
 
+#[derive(Debug)]
+enum OpsExecAction {
+    ReleaseBatch {
+        stream_id: StreamId,
+        sequences: Vec<u64>,
+        ranges: Vec<SequenceRange>,
+        payload_bytes: u64,
+        encoded_bytes: u64,
+    },
+    RemoveSegment {
+        segment_id: u64,
+        sealing_active: bool,
+        purged_records: u64,
+        purged_payload_bytes: u64,
+        purged_encoded_bytes: u64,
+    },
+    CompactManifest {
+        #[cfg(debug_assertions)]
+        expected_chk_bytes: u64,
+    },
+}
+
+#[derive(Debug)]
+struct OpsExecStep {
+    action: OpsExecAction,
+    #[cfg(debug_assertions)]
+    expected_actual_bytes: u64,
+    #[cfg(debug_assertions)]
+    expected_log_bytes: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct OpsPlan {
+    steps: Vec<OpsExecStep>,
+    #[cfg(debug_assertions)]
+    projected_final_weight: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct OpsExecutionReport {
+    pub(crate) purged: EvictReport,
+    pub(crate) reclaimed: ReclaimReport,
+    pub(crate) manifest_compacted: bool,
+}
+
 pub(crate) struct ReadableSegment {
     pub(crate) path: PathBuf,
     pub(crate) file: Arc<File>,
@@ -318,12 +363,11 @@ pub(crate) struct Storage {
     recovery: RecoveryStats,
     state_changed: bool,
     defer_stats_publication: bool,
-    defer_capacity_compaction: bool,
 }
 
 impl Storage {
     pub(crate) fn open(config: Config) -> Result<Self> {
-        Self::open_inner(config, true, true, false)
+        Self::open_inner(config, true, true)
     }
 
     pub(crate) fn open_existing_for_ops_with_config(
@@ -354,15 +398,10 @@ impl Storage {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "ROOT file does not exist"),
             ));
         }
-        Self::open_inner(config, false, validate_on_open, true)
+        Self::open_inner(config, false, validate_on_open)
     }
 
-    fn open_inner(
-        config: Config,
-        allow_create: bool,
-        validate_on_open: bool,
-        defer_capacity_compaction: bool,
-    ) -> Result<Self> {
+    fn open_inner(config: Config, allow_create: bool, validate_on_open: bool) -> Result<Self> {
         let started = Instant::now();
         config.validate()?;
         if allow_create {
@@ -387,7 +426,6 @@ impl Storage {
             control,
             initialized_temporaries.saturating_add(root_temporaries),
         )?;
-        storage.defer_capacity_compaction = defer_capacity_compaction;
         storage.actual_file_bytes = storage.calculate_actual_file_bytes_from_disk()?;
         storage.recovery.elapsed = started.elapsed();
         if validate_on_open {
@@ -427,25 +465,7 @@ impl Storage {
             .map_or_else(StreamStats::default, PublishedStreamState::stats)
     }
 
-    pub(crate) fn compact_manifest_for_ops(&mut self, force: bool) -> Result<bool> {
-        if !self.manifest_has_uncompacted_frames() {
-            return Ok(false);
-        }
-        if !force {
-            let current_control_bytes = self.manifest.control_file_len()?;
-            let exact_checkpoint_bytes = self.exact_checkpoint_bytes_current()?;
-            let compacted_control_bytes = exact_checkpoint_bytes
-                .checked_add(MANIFEST_LOG_HEADER_LEN)
-                .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
-            if compacted_control_bytes > current_control_bytes {
-                return Ok(false);
-            }
-        }
-        self.compact_manifest()?;
-        self.sync_published_stats()?;
-        Ok(true)
-    }
-
+    #[cfg(debug_assertions)]
     fn exact_checkpoint_bytes_current(&self) -> Result<u64> {
         let segments = self
             .segments
@@ -704,7 +724,6 @@ impl Storage {
             recovery,
             state_changed: false,
             defer_stats_publication: false,
-            defer_capacity_compaction: false,
         };
         storage.rebuild_indexes(
             scanned_records,
@@ -1150,107 +1169,206 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn purge_stream_oldest_records(
-        &mut self,
-        stream_id: StreamId,
-        max_records: u64,
-    ) -> Result<EvictReport> {
-        if max_records == 0 {
-            return Ok(EvictReport::default());
-        }
-        let mut total_report = EvictReport::default();
-        while total_report.records < max_records {
-            let remaining = max_records - total_report.records;
-            let batch_limit = usize::try_from(remaining)
-                .unwrap_or(usize::MAX)
-                .min(self.config.max_release_records.min(4_096));
-            let (sequences, payload_bytes, encoded_bytes) = {
-                let published = self
-                    .published
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let Some(stream) = published.streams.get(&stream_id) else {
-                    break;
-                };
-                let mut sequences = Vec::new();
-                let mut payload_bytes = 0_u64;
-                let mut encoded_bytes = 0_u64;
-                for (&sequence, &pointer) in stream.pending.iter().take(batch_limit) {
-                    let segment = published.segments.get(&pointer.segment_id).ok_or_else(|| {
-                        Error::corruption(
-                            &self.segments_directory,
-                            0,
-                            "pending index points to missing segment",
-                        )
-                    })?;
-                    let record =
-                        segment
-                            .records
-                            .get(pointer.ordinal)
-                            .copied()
-                            .ok_or_else(|| {
-                                Error::corruption(
-                                    &segment.path,
-                                    0,
-                                    "pending index points outside segment records",
-                                )
-                            })?;
-                    let record_encoded = record.encoded_bytes(&segment.path)?;
-                    sequences.push(sequence);
-                    payload_bytes = payload_bytes.saturating_add(record.payload_len);
-                    encoded_bytes = encoded_bytes.saturating_add(record_encoded);
-                }
-                (sequences, payload_bytes, encoded_bytes)
-            };
-            if sequences.is_empty() {
-                break;
-            }
-            let ranges = coalesce_sequences(&sequences);
-            self.append_manifest_group(
-                &[ManifestBody::Release(ReleaseBody { stream_id, ranges })],
-                DurabilityOutcome::Unknown,
-            )?;
-            let evicted_records = u64::try_from(sequences.len()).unwrap_or(u64::MAX);
-            self.maintenance.evicted_records = self
-                .maintenance
-                .evicted_records
-                .saturating_add(evicted_records);
-            self.maintenance.evicted_payload_bytes = self
-                .maintenance
-                .evicted_payload_bytes
-                .saturating_add(payload_bytes);
-            self.apply_pending_removals(&[(stream_id, sequences)], true);
-            self.maybe_compact_manifest()?;
-            total_report.records = total_report.records.saturating_add(evicted_records);
-            total_report.payload_bytes = total_report.payload_bytes.saturating_add(payload_bytes);
-            total_report.encoded_bytes = total_report.encoded_bytes.saturating_add(encoded_bytes);
-        }
-        if total_report.records > 0 {
-            self.sync_published_stats()?;
-        }
-        Ok(total_report)
-    }
-
     #[allow(clippy::too_many_lines)]
-    pub(crate) fn preflight_ops_maintenance(
+    pub(crate) fn plan_ops_maintenance(
         &self,
         purge: Option<(StreamId, Option<u64>, Option<u64>)>,
         run_reclaim: bool,
         compact_mode: crate::ops::CompactMode,
-    ) -> Result<Option<u64>> {
-        let Capacity::Bounded { total_bytes, .. } = self.config.capacity else {
-            return Ok(None);
-        };
+    ) -> Result<OpsPlan> {
+        #[derive(Clone)]
+        struct SelectedPurgeRecord {
+            sequence: u64,
+            pointer: RecordPointer,
+            payload_len: u64,
+            encoded_bytes: u64,
+        }
+
+        #[derive(Clone)]
+        enum PlanStep {
+            ReleaseBatch {
+                stream_id: StreamId,
+                sequences: Vec<u64>,
+                ranges: Vec<SequenceRange>,
+                pointers: Vec<RecordPointer>,
+                payload_bytes: u64,
+                encoded_bytes: u64,
+                frame_bytes: u64,
+            },
+            RemoveSegment {
+                segment_id: u64,
+                sealing_active: bool,
+                purged_records: u64,
+                purged_payload_bytes: u64,
+                purged_encoded_bytes: u64,
+            },
+        }
+
+        impl PlanStep {
+            fn to_exec_action(&self) -> OpsExecAction {
+                match self {
+                    Self::ReleaseBatch {
+                        stream_id,
+                        sequences,
+                        ranges,
+                        payload_bytes,
+                        encoded_bytes,
+                        ..
+                    } => OpsExecAction::ReleaseBatch {
+                        stream_id: *stream_id,
+                        sequences: sequences.clone(),
+                        ranges: ranges.clone(),
+                        payload_bytes: *payload_bytes,
+                        encoded_bytes: *encoded_bytes,
+                    },
+                    Self::RemoveSegment {
+                        segment_id,
+                        sealing_active,
+                        purged_records,
+                        purged_payload_bytes,
+                        purged_encoded_bytes,
+                    } => OpsExecAction::RemoveSegment {
+                        segment_id: *segment_id,
+                        sealing_active: *sealing_active,
+                        purged_records: *purged_records,
+                        purged_payload_bytes: *purged_payload_bytes,
+                        purged_encoded_bytes: *purged_encoded_bytes,
+                    },
+                }
+            }
+        }
 
         struct SimSegment {
             file_len: u64,
-            epoch_count: u64,
-            footer: Option<crate::format::SegmentFooter>,
+            record_count: u64,
             released: Vec<bool>,
+            released_count: u64,
+            range_count: u64,
             stream_max_sequences: BTreeMap<StreamId, u64>,
         }
 
-        let mut release_batches = Vec::<(Vec<u64>, Vec<RecordPointer>)>::new();
+        impl SimSegment {
+            fn from_segment(seg: &Segment) -> Result<Self> {
+                let record_count = u64::try_from(seg.record_count())
+                    .map_err(|_| Error::invalid_config("record count does not fit u64"))?;
+                let mut released_count = 0_u64;
+                let mut range_count = 0_u64;
+                let mut prev = false;
+                for &flag in &seg.released {
+                    if flag {
+                        released_count += 1;
+                        if !prev {
+                            range_count += 1;
+                        }
+                    }
+                    prev = flag;
+                }
+                Ok(Self {
+                    file_len: seg.file_len,
+                    record_count,
+                    released: seg.released.clone(),
+                    released_count,
+                    range_count,
+                    stream_max_sequences: seg.stream_max_sequences.clone(),
+                })
+            }
+
+            fn mark_released(&mut self, ordinal: usize) {
+                if ordinal >= self.released.len() || self.released[ordinal] {
+                    return;
+                }
+                let left = ordinal > 0 && self.released[ordinal - 1];
+                let right = ordinal + 1 < self.released.len() && self.released[ordinal + 1];
+                self.released[ordinal] = true;
+                self.released_count += 1;
+                match (left, right) {
+                    (false, false) => self.range_count += 1,
+                    (true, true) => self.range_count -= 1,
+                    (true, false) | (false, true) => {}
+                }
+            }
+
+            fn release_encoding_bytes(&self) -> Result<u64> {
+                if self.released_count == 0 {
+                    return Ok(0);
+                }
+                let range_bytes = self
+                    .range_count
+                    .checked_mul(16)
+                    .ok_or_else(|| Error::invalid_config("checkpoint range projection overflow"))?;
+                let bitmap_bytes =
+                    self.record_count
+                        .div_ceil(64)
+                        .checked_mul(8)
+                        .ok_or_else(|| {
+                            Error::invalid_config("checkpoint bitmap projection overflow")
+                        })?;
+                Ok(range_bytes.min(bitmap_bytes))
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        struct TopologySnapshot {
+            segment_bytes: u64,
+            headroom_bytes: u64,
+            exact_chk_bytes: u64,
+            segments_empty: bool,
+        }
+
+        #[derive(Clone, Copy)]
+        enum StepMeta {
+            Release { frame_bytes: u64 },
+            RemoveSealed { removal_frame_uncompacted: u64 },
+            RemoveActive { removal_frame_uncompacted: u64 },
+        }
+
+        #[derive(Clone, Copy)]
+        struct CompactSimState {
+            chk_bytes: u64,
+            log_bytes: u64,
+            has_compacted: bool,
+        }
+
+        let flush_releases = |stream_id: StreamId,
+                              pending: &mut Vec<SelectedPurgeRecord>,
+                              out: &mut Vec<PlanStep>|
+         -> Result<()> {
+            if pending.is_empty() {
+                return Ok(());
+            }
+            for chunk in pending.chunks(self.config.max_release_records) {
+                let sequences = chunk.iter().map(|rec| rec.sequence).collect::<Vec<_>>();
+                let ranges = coalesce_sequences(&sequences);
+                let range_bytes = u64::try_from(ranges.len())
+                    .map_err(|_| Error::invalid_config("range count does not fit u64"))?
+                    .checked_mul(16)
+                    .ok_or_else(|| Error::invalid_config("release frame projection overflow"))?;
+                let frame_bytes = MANIFEST_FRAME_HEADER_LEN
+                    .checked_add(24)
+                    .and_then(|bytes| bytes.checked_add(range_bytes))
+                    .ok_or_else(|| Error::invalid_config("release frame projection overflow"))?;
+                let pointers = chunk.iter().map(|rec| rec.pointer).collect::<Vec<_>>();
+                let payload_bytes = chunk
+                    .iter()
+                    .fold(0_u64, |acc, rec| acc.saturating_add(rec.payload_len));
+                let encoded_bytes = chunk
+                    .iter()
+                    .fold(0_u64, |acc, rec| acc.saturating_add(rec.encoded_bytes));
+                out.push(PlanStep::ReleaseBatch {
+                    stream_id,
+                    sequences,
+                    ranges,
+                    pointers,
+                    payload_bytes,
+                    encoded_bytes,
+                    frame_bytes,
+                });
+            }
+            pending.clear();
+            Ok(())
+        };
+
+        let mut selected_by_segment = BTreeMap::<u64, Vec<SelectedPurgeRecord>>::new();
         if let Some((stream_id, max_records, min_encoded_bytes)) = purge {
             let published = self
                 .published
@@ -1259,209 +1377,236 @@ impl Storage {
             if let Some(stream) = published.streams.get(&stream_id) {
                 if let Some(record_cap) = max_records {
                     if record_cap > 0 {
-                        let batch_max = self.config.max_release_records.min(4_096);
-                        let mut iter = stream.pending.iter();
-                        let mut remaining = record_cap;
-                        while remaining > 0 {
-                            let take_n = usize::try_from(remaining)
-                                .unwrap_or(usize::MAX)
-                                .min(batch_max);
-                            let mut seqs = Vec::new();
-                            let mut ptrs = Vec::new();
-                            for (&seq, &ptr) in iter.by_ref().take(take_n) {
-                                seqs.push(seq);
-                                ptrs.push(ptr);
-                            }
-                            if seqs.is_empty() {
-                                break;
-                            }
-                            remaining -= seqs.len() as u64;
-                            release_batches.push((seqs, ptrs));
+                        let take_n = usize::try_from(record_cap).unwrap_or(usize::MAX);
+                        for (&sequence, &pointer) in stream.pending.iter().take(take_n) {
+                            let seg =
+                                published.segments.get(&pointer.segment_id).ok_or_else(|| {
+                                    Error::corruption(
+                                        &self.segments_directory,
+                                        0,
+                                        "pending index points to missing segment",
+                                    )
+                                })?;
+                            let rec =
+                                seg.records.get(pointer.ordinal).copied().ok_or_else(|| {
+                                    Error::corruption(
+                                        &seg.path,
+                                        0,
+                                        "pending index points outside segment records",
+                                    )
+                                })?;
+                            let encoded_bytes = rec.encoded_bytes(&seg.path)?;
+                            selected_by_segment
+                                .entry(pointer.segment_id)
+                                .or_default()
+                                .push(SelectedPurgeRecord {
+                                    sequence,
+                                    pointer,
+                                    payload_len: rec.payload_len,
+                                    encoded_bytes,
+                                });
                         }
                     }
                 } else if let Some(target_bytes) = min_encoded_bytes {
                     if target_bytes > 0 {
-                        let mut iter = stream.pending.iter();
                         let mut accumulated = 0_u64;
-                        while accumulated < target_bytes {
-                            let remaining_bytes = target_bytes - accumulated;
-                            let mut seqs = Vec::new();
-                            let mut ptrs = Vec::new();
-                            let mut batch_bytes = 0_u64;
-                            for (&seq, &ptr) in iter.by_ref().take(self.config.max_release_records)
-                            {
-                                let seg =
-                                    published.segments.get(&ptr.segment_id).ok_or_else(|| {
-                                        Error::corruption(
-                                            &self.segments_directory,
-                                            0,
-                                            "pending index points to missing segment",
-                                        )
-                                    })?;
-                                let rec =
-                                    seg.records.get(ptr.ordinal).copied().ok_or_else(|| {
-                                        Error::corruption(
-                                            &seg.path,
-                                            0,
-                                            "pending index points outside segment records",
-                                        )
-                                    })?;
-                                batch_bytes =
-                                    batch_bytes.saturating_add(rec.encoded_bytes(&seg.path)?);
-                                seqs.push(seq);
-                                ptrs.push(ptr);
-                                if batch_bytes >= remaining_bytes {
-                                    break;
-                                }
-                            }
-                            if seqs.is_empty() {
+                        for (&sequence, &pointer) in &stream.pending {
+                            let seg =
+                                published.segments.get(&pointer.segment_id).ok_or_else(|| {
+                                    Error::corruption(
+                                        &self.segments_directory,
+                                        0,
+                                        "pending index points to missing segment",
+                                    )
+                                })?;
+                            let rec =
+                                seg.records.get(pointer.ordinal).copied().ok_or_else(|| {
+                                    Error::corruption(
+                                        &seg.path,
+                                        0,
+                                        "pending index points outside segment records",
+                                    )
+                                })?;
+                            let encoded_bytes = rec.encoded_bytes(&seg.path)?;
+                            accumulated = accumulated.saturating_add(encoded_bytes);
+                            selected_by_segment
+                                .entry(pointer.segment_id)
+                                .or_default()
+                                .push(SelectedPurgeRecord {
+                                    sequence,
+                                    pointer,
+                                    payload_len: rec.payload_len,
+                                    encoded_bytes,
+                                });
+                            if accumulated >= target_bytes {
                                 break;
                             }
-                            accumulated = accumulated.saturating_add(batch_bytes);
-                            release_batches.push((seqs, ptrs));
                         }
                     }
                 }
             }
         }
 
-        let mut sim_log_bytes = self.manifest.file_len();
-        let mut sim_chk_bytes = self
-            .manifest
-            .control_file_len()?
-            .checked_sub(sim_log_bytes)
-            .ok_or_else(|| Error::corruption(&self.config.root, 0, "control byte underflow"))?;
-        let mut sim_last_seq = self.manifest.last_seq;
+        let mut base_steps = Vec::<PlanStep>::new();
+        if run_reclaim {
+            for (&seg_id, seg) in &self.segments {
+                if seg.footer.is_some() && seg.unreleased_records == 0 {
+                    base_steps.push(PlanStep::RemoveSegment {
+                        segment_id: seg_id,
+                        sealing_active: false,
+                        purged_records: 0,
+                        purged_payload_bytes: 0,
+                        purged_encoded_bytes: 0,
+                    });
+                }
+            }
+        }
+        if let Some((stream_id, _, _)) = purge {
+            let mut pending_releases = Vec::<SelectedPurgeRecord>::new();
+            for (seg_id, group) in selected_by_segment {
+                let seg = &self.segments[&seg_id];
+                let group_records = u64::try_from(group.len()).unwrap_or(u64::MAX);
+                if run_reclaim && group_records == seg.unreleased_records {
+                    flush_releases(stream_id, &mut pending_releases, &mut base_steps)?;
+                    let purged_payload_bytes = group
+                        .iter()
+                        .fold(0_u64, |acc, rec| acc.saturating_add(rec.payload_len));
+                    let purged_encoded_bytes = group
+                        .iter()
+                        .fold(0_u64, |acc, rec| acc.saturating_add(rec.encoded_bytes));
+                    base_steps.push(PlanStep::RemoveSegment {
+                        segment_id: seg_id,
+                        sealing_active: seg.footer.is_none(),
+                        purged_records: group_records,
+                        purged_payload_bytes,
+                        purged_encoded_bytes,
+                    });
+                } else {
+                    pending_releases.extend(group);
+                }
+            }
+            flush_releases(stream_id, &mut pending_releases, &mut base_steps)?;
+        }
+        if run_reclaim {
+            if let Some(active_id) = self.active_segment {
+                if self.segments[&active_id].unreleased_records == 0 {
+                    base_steps.push(PlanStep::RemoveSegment {
+                        segment_id: active_id,
+                        sealing_active: true,
+                        purged_records: 0,
+                        purged_payload_bytes: 0,
+                        purged_encoded_bytes: 0,
+                    });
+                }
+            }
+        }
+
+        let all_stream_count = u64::try_from(self.streams.len())
+            .map_err(|_| Error::invalid_config("stream count does not fit u64"))?;
+        let durable_stream_count = u64::try_from(
+            self.streams
+                .values()
+                .filter(|stream| stream.highwater.is_some())
+                .count(),
+        )
+        .map_err(|_| Error::invalid_config("stream count does not fit u64"))?;
+
+        let compute_snapshot = |sim_segments: &BTreeMap<u64, SimSegment>,
+                                sim_active: Option<u64>|
+         -> Result<TopologySnapshot> {
+            let mut checkpoint_reserve = CHECKPOINT_HEADER_LEN
+                .checked_add(24)
+                .and_then(|bytes| bytes.checked_add(all_stream_count.checked_mul(16)?))
+                .ok_or_else(|| Error::invalid_config("checkpoint reserve overflow"))?;
+            let mut exact_chk_bytes = CHECKPOINT_HEADER_LEN
+                .checked_add(24)
+                .and_then(|bytes| bytes.checked_add(durable_stream_count.checked_mul(16)?))
+                .ok_or_else(|| Error::invalid_config("checkpoint projection overflow"))?;
+            let mut largest_segment_streams = 0_u64;
+            let mut segment_bytes = 0_u64;
+
+            for seg in sim_segments.values() {
+                let bitmap_bytes = seg
+                    .record_count
+                    .div_ceil(64)
+                    .checked_mul(8)
+                    .ok_or_else(|| Error::invalid_config("checkpoint bitmap reserve overflow"))?;
+                checkpoint_reserve = checkpoint_reserve
+                    .checked_add(72)
+                    .and_then(|bytes| bytes.checked_add(bitmap_bytes))
+                    .ok_or_else(|| Error::invalid_config("checkpoint reserve overflow"))?;
+                let enc_bytes = seg.release_encoding_bytes()?;
+                exact_chk_bytes = exact_chk_bytes
+                    .checked_add(72)
+                    .and_then(|bytes| bytes.checked_add(enc_bytes))
+                    .ok_or_else(|| Error::invalid_config("checkpoint projection overflow"))?;
+                largest_segment_streams = largest_segment_streams.max(
+                    u64::try_from(seg.stream_max_sequences.len())
+                        .map_err(|_| Error::invalid_config("segment stream count overflow"))?,
+                );
+                segment_bytes = segment_bytes
+                    .checked_add(seg.file_len)
+                    .ok_or_else(|| Error::invalid_config("segment byte projection overflow"))?;
+            }
+
+            let manifest_reserve = self.largest_manifest_group(largest_segment_streams)?;
+            let headroom_bytes = checkpoint_reserve
+                .checked_add(manifest_reserve)
+                .and_then(|bytes| {
+                    bytes.checked_add(if sim_active.is_some() {
+                        SEGMENT_FOOTER_LEN
+                    } else {
+                        0
+                    })
+                })
+                .ok_or_else(|| Error::invalid_config("maintenance headroom overflow"))?;
+
+            Ok(TopologySnapshot {
+                segment_bytes,
+                headroom_bytes,
+                exact_chk_bytes,
+                segments_empty: sim_segments.is_empty(),
+            })
+        };
+
+        let mut sim_segments = BTreeMap::new();
+        for (&seg_id, seg) in &self.segments {
+            sim_segments.insert(seg_id, SimSegment::from_segment(seg)?);
+        }
         let mut sim_active = self.active_segment;
-        let stream_highwaters = self
-            .streams
-            .iter()
-            .filter_map(|(id, state)| state.highwater.map(|hw| (*id, hw)))
-            .collect::<BTreeMap<_, _>>();
         let mut sim_persisted_hw = self
             .streams
             .iter()
             .filter_map(|(id, state)| state.persisted_highwater.map(|hw| (*id, hw)))
             .collect::<BTreeMap<_, _>>();
-        let mut sim_segments = self
-            .segments
-            .iter()
-            .map(|(&seg_id, seg)| {
-                (
-                    seg_id,
-                    SimSegment {
-                        file_len: seg.file_len,
-                        epoch_count: u64::try_from(seg.epochs.len()).unwrap_or(u64::MAX),
-                        footer: seg.footer,
-                        released: seg.released.clone(),
-                        stream_max_sequences: seg.stream_max_sequences.clone(),
-                    },
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
 
-        let encode_chk_len = |last_seq: u64, segments: &BTreeMap<u64, SimSegment>| -> Result<u64> {
-            let cp_segments = segments
-                .iter()
-                .map(|(&seg_id, seg)| {
-                    (
-                        seg_id,
-                        CheckpointSegment {
-                            lifecycle: seg
-                                .footer
-                                .map_or(SegmentLifecycle::Active, SegmentLifecycle::Sealed),
-                            record_count: u64::try_from(seg.released.len())
-                                .expect("segment record count fits u64"),
-                            releases: ReleaseEncoding::from_flags(&seg.released),
-                        },
-                    )
-                })
-                .collect();
-            let cp = checkpoint_from_state(
-                self.root_id,
-                last_seq,
-                self.next_segment_id,
-                stream_highwaters.clone(),
-                cp_segments,
-            );
-            let bytes = cp.encode().map_err(|error| {
-                Error::corruption(self.config.root.join(CHECKPOINT_FILE), 0, error.to_string())
-            })?;
-            u64::try_from(bytes.len())
-                .map_err(|_| Error::invalid_config("checkpoint length does not fit u64"))
-        };
+        let step_count = base_steps.len();
+        let mut snapshots = Vec::with_capacity(step_count + 1);
+        let mut step_metas = Vec::with_capacity(step_count);
+        snapshots.push(compute_snapshot(&sim_segments, sim_active)?);
 
-        // Step 1: Simulate release batches under `defer_capacity_compaction = true`.
-        for (seqs, ptrs) in &release_batches {
-            let ranges = coalesce_sequences(seqs);
-            let range_bytes = u64::try_from(ranges.len())
-                .map_err(|_| Error::invalid_config("range count does not fit u64"))?
-                .checked_mul(16)
-                .ok_or_else(|| Error::invalid_config("release frame projection overflow"))?;
-            let frame_bytes = MANIFEST_FRAME_HEADER_LEN
-                .checked_add(24)
-                .and_then(|bytes| bytes.checked_add(range_bytes))
-                .ok_or_else(|| Error::invalid_config("release frame projection overflow"))?;
-            sim_log_bytes = sim_log_bytes
-                .checked_add(frame_bytes)
-                .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
-            sim_last_seq = sim_last_seq.saturating_add(1);
-            for ptr in ptrs {
-                if let Some(seg) = sim_segments.get_mut(&ptr.segment_id) {
-                    if let Some(slot) = seg.released.get_mut(ptr.ordinal) {
-                        *slot = true;
+        for step in &base_steps {
+            match step {
+                PlanStep::ReleaseBatch {
+                    pointers,
+                    frame_bytes,
+                    ..
+                } => {
+                    for ptr in pointers {
+                        if let Some(seg) = sim_segments.get_mut(&ptr.segment_id) {
+                            seg.mark_released(ptr.ordinal);
+                        }
                     }
-                }
-            }
-            if sim_log_bytes >= MANIFEST_COMPACTION_TRIGGER_BYTES {
-                sim_chk_bytes = encode_chk_len(sim_last_seq, &sim_segments)?;
-                sim_log_bytes = MANIFEST_LOG_HEADER_LEN;
-                sim_persisted_hw = stream_highwaters.clone();
-            }
-        }
-
-        // Step 2: Simulate `Storage::reclaim(ReclaimKind::Explicit)` line-for-line.
-        if run_reclaim {
-            if let Some(active) = sim_active {
-                if sim_segments[&active].released.iter().all(|&r| r) {
-                    let seg = sim_segments
-                        .get_mut(&active)
-                        .expect("active segment exists");
-                    seg.file_len = seg
-                        .file_len
-                        .checked_add(SEGMENT_FOOTER_LEN)
-                        .ok_or_else(|| Error::invalid_config("segment byte projection overflow"))?;
-                    seg.footer = Some(crate::format::SegmentFooter {
-                        segment_id: active,
-                        segment_bytes: seg.file_len,
-                        epoch_count: seg.epoch_count,
-                        segment_digest: 0,
+                    step_metas.push(StepMeta::Release {
+                        frame_bytes: *frame_bytes,
                     });
-                    sim_active = None;
-                    sim_log_bytes = sim_log_bytes
-                        .checked_add(80)
-                        .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
-                    sim_last_seq = sim_last_seq.saturating_add(1);
-                    if sim_log_bytes >= MANIFEST_COMPACTION_TRIGGER_BYTES {
-                        sim_chk_bytes = encode_chk_len(sim_last_seq, &sim_segments)?;
-                        sim_log_bytes = MANIFEST_LOG_HEADER_LEN;
-                        sim_persisted_hw = stream_highwaters.clone();
-                    }
                 }
-            }
-
-            let eligible = sim_segments
-                .iter()
-                .filter(|(_, seg)| seg.footer.is_some() && seg.released.iter().all(|&r| r))
-                .map(|(&seg_id, _)| seg_id)
-                .collect::<Vec<_>>();
-            let batches = eligible.chunks(AUTOMATIC_RECLAIM_SEGMENTS_PER_JOB).len();
-            for (index, batch) in eligible
-                .chunks(AUTOMATIC_RECLAIM_SEGMENTS_PER_JOB)
-                .enumerate()
-            {
-                for &seg_id in batch {
-                    let seg = &sim_segments[&seg_id];
+                PlanStep::RemoveSegment {
+                    segment_id,
+                    sealing_active,
+                    ..
+                } => {
+                    let seg = &sim_segments[segment_id];
                     let mut advancing = 0_u64;
                     for (&s_id, &seq) in &seg.stream_max_sequences {
                         if sim_persisted_hw.get(&s_id).is_none_or(|&cur| seq > cur) {
@@ -1469,118 +1614,698 @@ impl Storage {
                             advancing += 1;
                         }
                     }
-                    let frame_bytes = 64_u64
+                    let removal_frame_uncompacted = 64_u64
                         .checked_add(advancing.checked_mul(16).ok_or_else(|| {
                             Error::invalid_config("removal frame projection overflow")
                         })?)
                         .ok_or_else(|| {
                             Error::invalid_config("removal frame projection overflow")
                         })?;
-                    sim_log_bytes = sim_log_bytes
-                        .checked_add(frame_bytes)
-                        .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
-                    sim_last_seq = sim_last_seq.saturating_add(1);
-                }
-                for seg_id in batch {
-                    sim_segments.remove(seg_id);
-                }
-                if index + 1 < batches && sim_log_bytes >= MANIFEST_COMPACTION_TRIGGER_BYTES {
-                    sim_chk_bytes = encode_chk_len(sim_last_seq, &sim_segments)?;
-                    sim_log_bytes = MANIFEST_LOG_HEADER_LEN;
-                    sim_persisted_hw = stream_highwaters.clone();
+                    if *sealing_active {
+                        sim_active = None;
+                        step_metas.push(StepMeta::RemoveActive {
+                            removal_frame_uncompacted,
+                        });
+                    } else {
+                        step_metas.push(StepMeta::RemoveSealed {
+                            removal_frame_uncompacted,
+                        });
+                    }
+                    sim_segments.remove(segment_id);
                 }
             }
-            if (!eligible.is_empty() && sim_segments.is_empty())
-                || sim_log_bytes >= MANIFEST_COMPACTION_TRIGGER_BYTES
-            {
-                sim_chk_bytes = encode_chk_len(sim_last_seq, &sim_segments)?;
-                sim_log_bytes = MANIFEST_LOG_HEADER_LEN;
-            }
+            snapshots.push(compute_snapshot(&sim_segments, sim_active)?);
         }
 
-        // Step 3: Simulate final ops compaction (`None`, `ShrinkOnly`, or `Force`).
-        if sim_log_bytes > MANIFEST_LOG_HEADER_LEN {
-            match compact_mode {
-                crate::ops::CompactMode::None => {}
-                crate::ops::CompactMode::ShrinkOnly => {
-                    let current_ctrl = sim_chk_bytes
-                        .checked_add(sim_log_bytes)
-                        .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
-                    let exact_chk = encode_chk_len(sim_last_seq, &sim_segments)?;
-                    let compacted_ctrl = exact_chk
-                        .checked_add(MANIFEST_LOG_HEADER_LEN)
-                        .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
-                    if compacted_ctrl <= current_ctrl {
-                        sim_chk_bytes = exact_chk;
-                        sim_log_bytes = MANIFEST_LOG_HEADER_LEN;
+        let removes_any_segment = base_steps
+            .iter()
+            .any(|step| matches!(step, PlanStep::RemoveSegment { .. }));
+
+        let initial_log_bytes = self.manifest.file_len();
+        let initial_chk_bytes = self
+            .manifest
+            .control_file_len()?
+            .checked_sub(initial_log_bytes)
+            .ok_or_else(|| Error::corruption(&self.config.root, 0, "control byte underflow"))?;
+        let initial_state = CompactSimState {
+            chk_bytes: initial_chk_bytes,
+            log_bytes: initial_log_bytes,
+            has_compacted: false,
+        };
+
+        let actual_at = |idx: usize, state: CompactSimState| -> Result<u64> {
+            ROOT_SUPERBLOCK_LEN
+                .checked_add(state.chk_bytes)
+                .and_then(|bytes| bytes.checked_add(state.log_bytes))
+                .and_then(|bytes| bytes.checked_add(snapshots[idx].segment_bytes))
+                .ok_or_else(|| Error::invalid_config("root byte projection overflow"))
+        };
+
+        let reopen_at = |idx: usize, state: CompactSimState| -> Result<u64> {
+            actual_at(idx, state)?
+                .checked_add(snapshots[idx].headroom_bytes)
+                .ok_or_else(|| Error::invalid_config("capacity projection overflow"))
+        };
+
+        let apply_compact =
+            |idx: usize, state: CompactSimState| -> Result<(CompactSimState, u64)> {
+                let pre_actual = actual_at(idx, state)?;
+                let snap = snapshots[idx];
+                let new_chk = snap.exact_chk_bytes;
+                let exec_chk_tmp = pre_actual
+                    .checked_add(new_chk)
+                    .ok_or_else(|| Error::invalid_config("capacity projection overflow"))?;
+                let mid_actual = ROOT_SUPERBLOCK_LEN
+                    .checked_add(new_chk)
+                    .and_then(|bytes| bytes.checked_add(state.log_bytes))
+                    .and_then(|bytes| bytes.checked_add(snap.segment_bytes))
+                    .ok_or_else(|| Error::invalid_config("capacity projection overflow"))?;
+                let mid_reopen = mid_actual
+                    .checked_add(snap.headroom_bytes)
+                    .ok_or_else(|| Error::invalid_config("capacity projection overflow"))?;
+                let exec_log_tmp = mid_actual
+                    .checked_add(MANIFEST_LOG_HEADER_LEN)
+                    .ok_or_else(|| Error::invalid_config("capacity projection overflow"))?;
+                let next_state = CompactSimState {
+                    chk_bytes: new_chk,
+                    log_bytes: MANIFEST_LOG_HEADER_LEN,
+                    has_compacted: true,
+                };
+                let post_reopen = reopen_at(idx, next_state)?;
+                Ok((
+                    next_state,
+                    exec_chk_tmp
+                        .max(mid_reopen)
+                        .max(exec_log_tmp)
+                        .max(post_reopen),
+                ))
+            };
+
+        let apply_step = |idx: usize, state: CompactSimState| -> Result<(CompactSimState, u64)> {
+            let pre_actual = actual_at(idx, state)?;
+            match step_metas[idx] {
+                StepMeta::Release { frame_bytes } => {
+                    let next_state = CompactSimState {
+                        chk_bytes: state.chk_bytes,
+                        log_bytes: state
+                            .log_bytes
+                            .checked_add(frame_bytes)
+                            .ok_or_else(|| Error::invalid_config("control byte overflow"))?,
+                        has_compacted: state.has_compacted,
+                    };
+                    let exec_disk = pre_actual
+                        .checked_add(frame_bytes)
+                        .ok_or_else(|| Error::invalid_config("capacity projection overflow"))?;
+                    let post_reopen = reopen_at(idx + 1, next_state)?;
+                    Ok((next_state, exec_disk.max(post_reopen)))
+                }
+                StepMeta::RemoveSealed {
+                    removal_frame_uncompacted,
+                } => {
+                    let rf = if state.has_compacted {
+                        64
+                    } else {
+                        removal_frame_uncompacted
+                    };
+                    let exec_before_unlink = pre_actual
+                        .checked_add(rf)
+                        .ok_or_else(|| Error::invalid_config("capacity projection overflow"))?;
+                    let next_state = CompactSimState {
+                        chk_bytes: state.chk_bytes,
+                        log_bytes: state
+                            .log_bytes
+                            .checked_add(rf)
+                            .ok_or_else(|| Error::invalid_config("control byte overflow"))?,
+                        has_compacted: state.has_compacted,
+                    };
+                    let post_reopen = reopen_at(idx + 1, next_state)?;
+                    Ok((next_state, exec_before_unlink.max(post_reopen)))
+                }
+                StepMeta::RemoveActive {
+                    removal_frame_uncompacted,
+                } => {
+                    let pre_reopen = reopen_at(idx, state)?;
+                    let sealed_live_reopen = pre_reopen
+                        .checked_add(80)
+                        .ok_or_else(|| Error::invalid_config("capacity projection overflow"))?;
+                    let rf = if state.has_compacted {
+                        64
+                    } else {
+                        removal_frame_uncompacted
+                    };
+                    let exec_before_unlink = pre_actual
+                        .checked_add(SEGMENT_FOOTER_LEN)
+                        .and_then(|bytes| bytes.checked_add(80))
+                        .and_then(|bytes| bytes.checked_add(rf))
+                        .ok_or_else(|| Error::invalid_config("capacity projection overflow"))?;
+                    let next_state = CompactSimState {
+                        chk_bytes: state.chk_bytes,
+                        log_bytes: state
+                            .log_bytes
+                            .checked_add(80)
+                            .and_then(|bytes| bytes.checked_add(rf))
+                            .ok_or_else(|| Error::invalid_config("control byte overflow"))?,
+                        has_compacted: state.has_compacted,
+                    };
+                    let post_reopen = reopen_at(idx + 1, next_state)?;
+                    Ok((
+                        next_state,
+                        exec_before_unlink.max(sealed_live_reopen).max(post_reopen),
+                    ))
+                }
+            }
+        };
+
+        let finish_plan = |state: CompactSimState,
+                           out_steps: Option<&mut Vec<OpsExecStep>>,
+                           budget: Option<u64>|
+         -> Result<Option<(CompactSimState, u64)>> {
+            let must_compact = (removes_any_segment
+                && snapshots[step_count].segments_empty
+                && state.log_bytes > MANIFEST_LOG_HEADER_LEN)
+                || (matches!(compact_mode, crate::ops::CompactMode::Force)
+                    && state.log_bytes > MANIFEST_LOG_HEADER_LEN);
+
+            if must_compact {
+                let (compacted, c_peak) = apply_compact(step_count, state)?;
+                if budget.is_some_and(|limit| c_peak > limit) {
+                    return Ok(None);
+                }
+                if let Some(steps) = out_steps {
+                    #[cfg(debug_assertions)]
+                    let expected_actual_bytes = actual_at(step_count, compacted)?;
+                    steps.push(OpsExecStep {
+                        action: OpsExecAction::CompactManifest {
+                            #[cfg(debug_assertions)]
+                            expected_chk_bytes: compacted.chk_bytes,
+                        },
+                        #[cfg(debug_assertions)]
+                        expected_actual_bytes,
+                        #[cfg(debug_assertions)]
+                        expected_log_bytes: compacted.log_bytes,
+                    });
+                }
+                return Ok(Some((compacted, c_peak)));
+            }
+
+            if matches!(compact_mode, crate::ops::CompactMode::ShrinkOnly)
+                && state.log_bytes > MANIFEST_LOG_HEADER_LEN
+            {
+                let current_ctrl = state
+                    .chk_bytes
+                    .checked_add(state.log_bytes)
+                    .ok_or_else(|| Error::invalid_config("control byte overflow"))?;
+                let compacted_ctrl = snapshots[step_count]
+                    .exact_chk_bytes
+                    .checked_add(MANIFEST_LOG_HEADER_LEN)
+                    .ok_or_else(|| Error::invalid_config("control byte overflow"))?;
+                if compacted_ctrl <= current_ctrl {
+                    let (compacted, c_peak) = apply_compact(step_count, state)?;
+                    match budget {
+                        Some(limit) => {
+                            if c_peak <= limit {
+                                if let Some(steps) = out_steps {
+                                    #[cfg(debug_assertions)]
+                                    let expected_actual_bytes = actual_at(step_count, compacted)?;
+                                    steps.push(OpsExecStep {
+                                        action: OpsExecAction::CompactManifest {
+                                            #[cfg(debug_assertions)]
+                                            expected_chk_bytes: compacted.chk_bytes,
+                                        },
+                                        #[cfg(debug_assertions)]
+                                        expected_actual_bytes,
+                                        #[cfg(debug_assertions)]
+                                        expected_log_bytes: compacted.log_bytes,
+                                    });
+                                }
+                                return Ok(Some((compacted, c_peak)));
+                            }
+                        }
+                        None => {
+                            if out_steps.is_some() {
+                                if let Some(steps) = out_steps {
+                                    #[cfg(debug_assertions)]
+                                    let expected_actual_bytes = actual_at(step_count, compacted)?;
+                                    steps.push(OpsExecStep {
+                                        action: OpsExecAction::CompactManifest {
+                                            #[cfg(debug_assertions)]
+                                            expected_chk_bytes: compacted.chk_bytes,
+                                        },
+                                        #[cfg(debug_assertions)]
+                                        expected_actual_bytes,
+                                        #[cfg(debug_assertions)]
+                                        expected_log_bytes: compacted.log_bytes,
+                                    });
+                                }
+                                return Ok(Some((compacted, c_peak)));
+                            }
+                            let uncompacted_reopen = reopen_at(step_count, state)?;
+                            if c_peak <= uncompacted_reopen {
+                                return Ok(Some((compacted, c_peak)));
+                            }
+                            return Ok(Some((state, uncompacted_reopen)));
+                        }
                     }
                 }
-                crate::ops::CompactMode::Force => {
-                    sim_chk_bytes = encode_chk_len(sim_last_seq, &sim_segments)?;
-                    sim_log_bytes = MANIFEST_LOG_HEADER_LEN;
+            }
+
+            let final_reopen = reopen_at(step_count, state)?;
+            if budget.is_some_and(|limit| final_reopen > limit) {
+                return Ok(None);
+            }
+            Ok(Some((state, final_reopen)))
+        };
+
+        let Capacity::Bounded { total_bytes, .. } = self.config.capacity else {
+            let mut state = initial_state;
+            let mut steps = Vec::with_capacity(step_count + 2);
+            for (idx, step) in base_steps.iter().enumerate() {
+                let (next_state, _) = apply_step(idx, state)?;
+                state = next_state;
+                #[cfg(debug_assertions)]
+                let expected_actual_bytes = actual_at(idx + 1, state)?;
+                steps.push(OpsExecStep {
+                    action: step.to_exec_action(),
+                    #[cfg(debug_assertions)]
+                    expected_actual_bytes,
+                    #[cfg(debug_assertions)]
+                    expected_log_bytes: state.log_bytes,
+                });
+                if idx + 1 < step_count && state.log_bytes >= MANIFEST_COMPACTION_TRIGGER_BYTES {
+                    let (compacted, _) = apply_compact(idx + 1, state)?;
+                    state = compacted;
+                    #[cfg(debug_assertions)]
+                    let compacted_actual = actual_at(idx + 1, state)?;
+                    steps.push(OpsExecStep {
+                        action: OpsExecAction::CompactManifest {
+                            #[cfg(debug_assertions)]
+                            expected_chk_bytes: state.chk_bytes,
+                        },
+                        #[cfg(debug_assertions)]
+                        expected_actual_bytes: compacted_actual,
+                        #[cfg(debug_assertions)]
+                        expected_log_bytes: state.log_bytes,
+                    });
                 }
             }
-        }
+            finish_plan(state, Some(&mut steps), None)?;
+            return Ok(OpsPlan {
+                steps,
+                #[cfg(debug_assertions)]
+                projected_final_weight: None,
+            });
+        };
 
-        // Step 4: Compute exact final `actual_file_bytes + maintenance_headroom_bytes`.
-        let stream_count = u64::try_from(self.streams.len())
-            .map_err(|_| Error::invalid_config("stream count does not fit u64"))?;
-        let mut checkpoint_reserve = CHECKPOINT_HEADER_LEN
-            .checked_add(24)
-            .and_then(|bytes| bytes.checked_add(stream_count.checked_mul(16)?))
-            .ok_or_else(|| Error::invalid_config("checkpoint reserve overflow"))?;
-        let mut largest_segment_streams = 0_u64;
-        let mut surviving_segment_bytes = 0_u64;
+        let can_reach_viable = |start_idx: usize,
+                                start_state: CompactSimState,
+                                budget: u64|
+         -> Result<Option<usize>> {
+            if start_idx == step_count {
+                return Ok(finish_plan(start_state, None, Some(budget))?.map(|_| step_count));
+            }
+            if apply_compact(start_idx, start_state)?.1 <= budget {
+                return Ok(Some(start_idx));
+            }
+            let mut cur = start_state;
+            for j in start_idx..step_count {
+                if cur.log_bytes >= MANIFEST_COMPACTION_TRIGGER_BYTES {
+                    return Ok(None);
+                }
+                let (next, peak) = apply_step(j, cur)?;
+                if peak > budget {
+                    return Ok(None);
+                }
+                cur = next;
+                if j + 1 == step_count {
+                    return Ok(finish_plan(cur, None, Some(budget))?.map(|_| step_count));
+                }
+                if apply_compact(j + 1, cur)?.1 <= budget {
+                    return Ok(Some(j + 1));
+                }
+            }
+            Ok(None)
+        };
 
-        for seg in sim_segments.values() {
-            let records = u64::try_from(seg.released.len())
-                .map_err(|_| Error::invalid_config("record count does not fit u64"))?;
-            let bitmap_bytes = records
-                .div_ceil(64)
-                .checked_mul(8)
-                .ok_or_else(|| Error::invalid_config("checkpoint bitmap reserve overflow"))?;
-            checkpoint_reserve = checkpoint_reserve
-                .checked_add(72)
-                .and_then(|bytes| bytes.checked_add(bitmap_bytes))
-                .ok_or_else(|| Error::invalid_config("checkpoint reserve overflow"))?;
-            largest_segment_streams = largest_segment_streams.max(
-                u64::try_from(seg.stream_max_sequences.len())
-                    .map_err(|_| Error::invalid_config("segment stream count does not fit u64"))?,
-            );
-            surviving_segment_bytes = surviving_segment_bytes
-                .checked_add(seg.file_len)
-                .ok_or_else(|| Error::invalid_config("segment byte projection overflow"))?;
-        }
-
-        let manifest_reserve = self.largest_manifest_group(largest_segment_streams)?;
-        let projected_headroom = checkpoint_reserve
-            .checked_add(manifest_reserve)
-            .and_then(|bytes| {
-                bytes.checked_add(if sim_active.is_some() {
-                    SEGMENT_FOOTER_LEN
+        let try_build_bounded =
+            |budget: u64, record_steps: bool| -> Result<Option<(Vec<OpsExecStep>, u64)>> {
+                let mut state = initial_state;
+                let mut steps = if record_steps {
+                    Vec::with_capacity(step_count + 2)
                 } else {
-                    0
-                })
-            })
-            .ok_or_else(|| Error::invalid_config("maintenance headroom overflow"))?;
+                    Vec::new()
+                };
+                let mut verified_uncompacted_until = 0_usize;
 
-        let final_control_bytes = sim_chk_bytes
-            .checked_add(sim_log_bytes)
-            .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
-        let projected_actual = ROOT_SUPERBLOCK_LEN
-            .checked_add(final_control_bytes)
-            .and_then(|bytes| bytes.checked_add(surviving_segment_bytes))
-            .ok_or_else(|| Error::invalid_config("root byte projection overflow"))?;
-        let needed_bytes = projected_actual
-            .checked_add(projected_headroom)
-            .ok_or_else(|| Error::invalid_config("capacity projection overflow"))?;
-        if needed_bytes > total_bytes {
-            return Err(Error::ExceedsCapacity {
-                needed_bytes,
-                total_bytes,
+                for (idx, step) in base_steps.iter().enumerate() {
+                    let mut take_defer = false;
+                    let mut deferred_state = state;
+                    if state.log_bytes == MANIFEST_LOG_HEADER_LEN {
+                        let (next, peak) = apply_step(idx, state)?;
+                        if peak > budget {
+                            return Ok(None);
+                        }
+                        deferred_state = next;
+                        take_defer = true;
+                    } else if state.log_bytes < MANIFEST_COMPACTION_TRIGGER_BYTES {
+                        let (next, peak) = apply_step(idx, state)?;
+                        if peak <= budget {
+                            if idx < verified_uncompacted_until {
+                                deferred_state = next;
+                                take_defer = true;
+                            } else if let Some(until) = can_reach_viable(idx + 1, next, budget)? {
+                                verified_uncompacted_until = until;
+                                deferred_state = next;
+                                take_defer = true;
+                            }
+                        }
+                    }
+
+                    if take_defer {
+                        state = deferred_state;
+                        if record_steps {
+                            #[cfg(debug_assertions)]
+                            let expected_actual_bytes = actual_at(idx + 1, state)?;
+                            steps.push(OpsExecStep {
+                                action: step.to_exec_action(),
+                                #[cfg(debug_assertions)]
+                                expected_actual_bytes,
+                                #[cfg(debug_assertions)]
+                                expected_log_bytes: state.log_bytes,
+                            });
+                        }
+                    } else {
+                        verified_uncompacted_until = 0;
+                        let (compacted, c_peak) = apply_compact(idx, state)?;
+                        if c_peak > budget {
+                            return Ok(None);
+                        }
+                        if record_steps {
+                            #[cfg(debug_assertions)]
+                            let compacted_actual = actual_at(idx, compacted)?;
+                            steps.push(OpsExecStep {
+                                action: OpsExecAction::CompactManifest {
+                                    #[cfg(debug_assertions)]
+                                    expected_chk_bytes: compacted.chk_bytes,
+                                },
+                                #[cfg(debug_assertions)]
+                                expected_actual_bytes: compacted_actual,
+                                #[cfg(debug_assertions)]
+                                expected_log_bytes: compacted.log_bytes,
+                            });
+                        }
+                        let (next, m_peak) = apply_step(idx, compacted)?;
+                        if m_peak > budget {
+                            return Ok(None);
+                        }
+                        state = next;
+                        if record_steps {
+                            #[cfg(debug_assertions)]
+                            let expected_actual_bytes = actual_at(idx + 1, state)?;
+                            steps.push(OpsExecStep {
+                                action: step.to_exec_action(),
+                                #[cfg(debug_assertions)]
+                                expected_actual_bytes,
+                                #[cfg(debug_assertions)]
+                                expected_log_bytes: state.log_bytes,
+                            });
+                        }
+                    }
+                }
+
+                let out_ref = if record_steps { Some(&mut steps) } else { None };
+                let Some((final_state, _)) = finish_plan(state, out_ref, Some(budget))? else {
+                    return Ok(None);
+                };
+                let final_weight = reopen_at(step_count, final_state)?;
+                Ok(Some((steps, final_weight)))
+            };
+
+        if let Some((steps, final_weight)) = try_build_bounded(total_bytes, true)? {
+            #[cfg(not(debug_assertions))]
+            let _ = final_weight;
+            return Ok(OpsPlan {
+                steps,
+                #[cfg(debug_assertions)]
+                projected_final_weight: Some(final_weight),
             });
         }
-        Ok(Some(needed_bytes))
+
+        let simulate_fixed_peak = |compact_between_steps: bool| -> Result<u64> {
+            let mut state = initial_state;
+            let mut max_peak = 0_u64;
+            for idx in 0..step_count {
+                if state.log_bytes > MANIFEST_LOG_HEADER_LEN
+                    && (compact_between_steps
+                        || state.log_bytes >= MANIFEST_COMPACTION_TRIGGER_BYTES)
+                {
+                    let (compacted, c_peak) = apply_compact(idx, state)?;
+                    max_peak = max_peak.max(c_peak);
+                    state = compacted;
+                }
+                let (next, m_peak) = apply_step(idx, state)?;
+                max_peak = max_peak.max(m_peak);
+                state = next;
+            }
+            let (_, f_peak) = finish_plan(state, None, None)?
+                .expect("unbounded finish_plan always returns a terminal state");
+            Ok(max_peak.max(f_peak))
+        };
+
+        let mut low = total_bytes.saturating_add(1);
+        let mut high = simulate_fixed_peak(false)?
+            .min(simulate_fixed_peak(true)?)
+            .max(low);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if try_build_bounded(mid, false)?.is_some() {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        Err(Error::ExceedsCapacity {
+            needed_bytes: low,
+            total_bytes,
+        })
+    }
+
+    pub(crate) fn execute_ops_plan(&mut self, plan: OpsPlan) -> Result<OpsExecutionReport> {
+        let mut report = OpsExecutionReport::default();
+        for step in plan.steps {
+            match step.action {
+                OpsExecAction::ReleaseBatch {
+                    stream_id,
+                    sequences,
+                    ranges,
+                    payload_bytes,
+                    encoded_bytes,
+                } => {
+                    self.append_manifest_group(
+                        &[ManifestBody::Release(ReleaseBody { stream_id, ranges })],
+                        DurabilityOutcome::Unknown,
+                    )?;
+                    #[cfg(test)]
+                    crate::test_crash::hit("ops.release.after_manifest_sync");
+                    let released_records = u64::try_from(sequences.len()).unwrap_or(u64::MAX);
+                    self.maintenance.evicted_records = self
+                        .maintenance
+                        .evicted_records
+                        .saturating_add(released_records);
+                    self.maintenance.evicted_payload_bytes = self
+                        .maintenance
+                        .evicted_payload_bytes
+                        .saturating_add(payload_bytes);
+                    self.apply_pending_removals(&[(stream_id, sequences)], true);
+                    report.purged.records = report.purged.records.saturating_add(released_records);
+                    report.purged.payload_bytes =
+                        report.purged.payload_bytes.saturating_add(payload_bytes);
+                    report.purged.encoded_bytes =
+                        report.purged.encoded_bytes.saturating_add(encoded_bytes);
+                }
+                OpsExecAction::RemoveSegment {
+                    segment_id,
+                    sealing_active,
+                    purged_records,
+                    purged_payload_bytes,
+                    purged_encoded_bytes,
+                } => {
+                    let removed_bytes = self.execute_ops_remove_segment(
+                        segment_id,
+                        sealing_active,
+                        purged_records,
+                        purged_payload_bytes,
+                    )?;
+                    report.purged.records = report.purged.records.saturating_add(purged_records);
+                    report.purged.payload_bytes = report
+                        .purged
+                        .payload_bytes
+                        .saturating_add(purged_payload_bytes);
+                    report.purged.encoded_bytes = report
+                        .purged
+                        .encoded_bytes
+                        .saturating_add(purged_encoded_bytes);
+                    report.reclaimed.segments = report.reclaimed.segments.saturating_add(1);
+                    report.reclaimed.bytes = report.reclaimed.bytes.saturating_add(removed_bytes);
+                }
+                OpsExecAction::CompactManifest {
+                    #[cfg(debug_assertions)]
+                    expected_chk_bytes,
+                } => {
+                    #[cfg(debug_assertions)]
+                    debug_assert_eq!(self.exact_checkpoint_bytes_current()?, expected_chk_bytes);
+                    self.compact_manifest()?;
+                    report.manifest_compacted = true;
+                }
+            }
+            #[cfg(debug_assertions)]
+            {
+                debug_assert_eq!(self.actual_file_bytes, step.expected_actual_bytes);
+                debug_assert_eq!(self.manifest.file_len(), step.expected_log_bytes);
+            }
+        }
+        self.sync_published_stats()?;
+        self.ensure_within_configured_capacity()?;
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(self.current_bounded_weight()?, plan.projected_final_weight);
+        Ok(report)
+    }
+
+    fn execute_ops_remove_segment(
+        &mut self,
+        segment_id: u64,
+        sealing_active: bool,
+        expected_purged_records: u64,
+        expected_purged_payload_bytes: u64,
+    ) -> Result<u64> {
+        let mut frames = Vec::with_capacity(2);
+        if sealing_active {
+            debug_assert_eq!(self.active_segment, Some(segment_id));
+            let previous_segment_bytes = self.segments[&segment_id].file_len;
+            let footer = self
+                .segments
+                .get_mut(&segment_id)
+                .expect("active segment exists")
+                .seal_data()?;
+            self.replace_actual_file_bytes(previous_segment_bytes, footer.segment_bytes)?;
+            self.active_segment = None;
+            self.maintenance.reclaim_rollovers =
+                self.maintenance.reclaim_rollovers.saturating_add(1);
+            frames.push(ManifestBody::SegmentSealed(SegmentSealedBody {
+                segment_id,
+                segment_bytes: footer.segment_bytes,
+                epoch_count: footer.epoch_count,
+                segment_digest: footer.segment_digest,
+            }));
+        } else {
+            debug_assert!(self.segments[&segment_id].footer.is_some());
+        }
+
+        let persisted_highwaters = self
+            .streams
+            .iter()
+            .filter_map(|(stream_id, stream)| {
+                stream
+                    .persisted_highwater
+                    .map(|sequence| (*stream_id, sequence))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let removal = self.removal_body(segment_id, &persisted_highwaters);
+        let advancing_highwaters = removal.highwaters.clone();
+        frames.push(ManifestBody::SegmentRemoved(removal));
+        self.append_manifest_group(&frames, DurabilityOutcome::Unknown)?;
+        #[cfg(test)]
+        crate::test_crash::hit("ops.remove_segment.after_manifest_sync");
+
+        for highwater in &advancing_highwaters {
+            self.streams
+                .get_mut(&highwater.stream_id)
+                .expect("removed segment stream exists")
+                .persisted_highwater = Some(highwater.sequence);
+        }
+
+        let segment = self
+            .segments
+            .remove(&segment_id)
+            .expect("removed segment exists");
+        if !sealing_active && segment.footer.is_some() && segment.unreleased_records == 0 {
+            self.reclaimable_segments = self
+                .reclaimable_segments
+                .checked_sub(1)
+                .expect("reclaimable segment accounting is exact");
+            self.reclaimable_bytes = self
+                .reclaimable_bytes
+                .checked_sub(segment.file_len)
+                .expect("reclaimable byte accounting is exact");
+        }
+        let bytes = segment.file_len;
+        let path = segment.path.clone();
+        let released = segment.released.clone();
+        drop(segment);
+
+        fs::remove_file(&path).map_err(|error| {
+            Error::io(
+                "delete reclaimed segment",
+                &path,
+                DurabilityOutcome::Unknown,
+                error,
+            )
+        })?;
+        sync_directory(&self.segments_directory, DurabilityOutcome::Unknown)?;
+        self.subtract_actual_file_bytes(bytes)?;
+        self.maintenance.reclaimed_segments = self.maintenance.reclaimed_segments.saturating_add(1);
+        self.maintenance.reclaimed_bytes = self.maintenance.reclaimed_bytes.saturating_add(bytes);
+
+        {
+            let mut published = self
+                .published
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let readable = published
+                .segments
+                .remove(&segment_id)
+                .expect("removed readable segment exists");
+            let mut evicted_records = 0_u64;
+            let mut evicted_payload_bytes = 0_u64;
+            for (ordinal, record) in readable.records.iter().enumerate() {
+                if released[ordinal] {
+                    continue;
+                }
+                if let Some(pub_stream) = published.streams.get_mut(&record.stream_id) {
+                    if pub_stream.pending.remove(&record.sequence).is_some() {
+                        pub_stream.pending_payload_bytes = pub_stream
+                            .pending_payload_bytes
+                            .checked_sub(record.payload_len)
+                            .expect("pending payload accounting is exact");
+                        pub_stream.evicted_records = pub_stream.evicted_records.saturating_add(1);
+                        pub_stream.evicted_payload_bytes = pub_stream
+                            .evicted_payload_bytes
+                            .saturating_add(record.payload_len);
+                    }
+                }
+                self.pending_records = self
+                    .pending_records
+                    .checked_sub(1)
+                    .expect("root pending record accounting is exact");
+                self.pending_payload_bytes = self
+                    .pending_payload_bytes
+                    .checked_sub(record.payload_len)
+                    .expect("root pending payload accounting is exact");
+                evicted_records = evicted_records.saturating_add(1);
+                evicted_payload_bytes = evicted_payload_bytes.saturating_add(record.payload_len);
+            }
+            debug_assert_eq!(evicted_records, expected_purged_records);
+            debug_assert_eq!(evicted_payload_bytes, expected_purged_payload_bytes);
+            self.maintenance.evicted_records = self
+                .maintenance
+                .evicted_records
+                .saturating_add(evicted_records);
+            self.maintenance.evicted_payload_bytes = self
+                .maintenance
+                .evicted_payload_bytes
+                .saturating_add(evicted_payload_bytes);
+        }
+        let _ = (expected_purged_records, expected_purged_payload_bytes);
+        Ok(bytes)
     }
 
     pub(crate) fn evict_stream_oldest(
@@ -2212,16 +2937,11 @@ impl Storage {
 
     fn maybe_compact_manifest(&mut self) -> Result<bool> {
         let log_bytes = self.manifest.file_len();
-        let effective_capacity = if self.defer_capacity_compaction {
-            Capacity::Unbounded
-        } else {
-            self.config.capacity
-        };
         if !manifest_compaction_required(
             log_bytes,
             self.actual_file_bytes,
             self.maintenance_headroom_bytes()?,
-            effective_capacity,
+            self.config.capacity,
         ) {
             return Ok(false);
         }

@@ -684,3 +684,528 @@ fn release_all_result(storage: &mut Storage) -> Result<()> {
         ids,
     }])
 }
+
+const OPS_CRASH_SCENARIO_ENV: &str = "CAMUS_TEST_OPS_CRASH_SCENARIO";
+const OPS_CRASH_CAPACITY_ENV: &str = "CAMUS_TEST_OPS_CRASH_CAPACITY";
+
+fn copy_root_tree(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_root_tree(&path, &target);
+        } else {
+            fs::copy(&path, &target).unwrap();
+        }
+    }
+}
+
+fn spawn_ops_crash_child(
+    root: &Path,
+    scenario: &str,
+    capacity_bytes: u64,
+    point: &str,
+    target: Option<&str>,
+    hit_number: Option<u64>,
+) {
+    let exe = std::env::current_exe().unwrap();
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "--exact",
+        "storage::crash_tests::ops_crash_child",
+        "--nocapture",
+    ])
+    .env(ROOT_ENV, root)
+    .env(OPS_CRASH_SCENARIO_ENV, scenario)
+    .env(OPS_CRASH_CAPACITY_ENV, capacity_bytes.to_string())
+    .env(crate::test_crash::POINT_ENV, point);
+    if let Some(target) = target {
+        cmd.env(crate::test_crash::TARGET_ENV, target);
+    }
+    if let Some(hit) = hit_number {
+        cmd.env(crate::test_crash::HIT_NUMBER_ENV, hit.to_string());
+    }
+    let output = cmd.output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(crate::test_crash::EXIT_CODE),
+        "ops crash child did not exit at crash point {point}: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(crate::test_crash::MARKER) && stderr.contains(point),
+        "unexpected crash stderr: {stderr}"
+    );
+}
+
+#[test]
+fn ops_crash_child() {
+    let Ok(scenario) = std::env::var(OPS_CRASH_SCENARIO_ENV) else {
+        return;
+    };
+    let root = PathBuf::from(std::env::var_os(ROOT_ENV).expect("ops crash root set"));
+    let total_bytes: u64 = std::env::var(OPS_CRASH_CAPACITY_ENV)
+        .expect("ops crash capacity set")
+        .parse()
+        .unwrap();
+
+    match scenario.as_str() {
+        "active_purge_2" => {
+            let cfg = Config::new(
+                &root,
+                Capacity::Bounded {
+                    total_bytes,
+                    when_full: FullPolicy::RejectNew,
+                },
+            )
+            .with_max_epoch_bytes(256)
+            .with_segment_bytes(512)
+            .with_max_release_records(1)
+            .with_max_commit_bytes(256);
+            crate::ops::purge_stream_with_config(
+                cfg,
+                StreamId::new(1),
+                crate::ops::PurgeTarget::All,
+            )
+            .unwrap();
+        }
+        "active_purge_100" => {
+            let cfg = Config::new(
+                &root,
+                Capacity::Bounded {
+                    total_bytes,
+                    when_full: FullPolicy::RejectNew,
+                },
+            )
+            .with_max_epoch_bytes(8 * 1024)
+            .with_segment_bytes(16 * 1024)
+            .with_max_release_records(1)
+            .with_max_commit_bytes(8 * 1024);
+            crate::ops::purge_stream_with_config(
+                cfg,
+                StreamId::new(1),
+                crate::ops::PurgeTarget::All,
+            )
+            .unwrap();
+        }
+        "partial_purge_95" => {
+            let cfg = Config::new(
+                &root,
+                Capacity::Bounded {
+                    total_bytes,
+                    when_full: FullPolicy::RejectNew,
+                },
+            )
+            .with_max_epoch_bytes(8 * 1024)
+            .with_segment_bytes(16 * 1024)
+            .with_max_release_records(1)
+            .with_max_commit_bytes(8 * 1024);
+            crate::ops::purge_stream_with_config(
+                cfg,
+                StreamId::new(1),
+                crate::ops::PurgeTarget::OldestRecords(95),
+            )
+            .unwrap();
+        }
+        "sealed_purge_31" => {
+            let cfg = Config::new(
+                &root,
+                Capacity::Bounded {
+                    total_bytes,
+                    when_full: FullPolicy::RejectNew,
+                },
+            )
+            .with_max_epoch_bytes(4 * 1024)
+            .with_segment_bytes(16 * 1024)
+            .with_max_release_records(1)
+            .with_max_commit_bytes(4 * 1024);
+            crate::ops::purge_stream_with_config(
+                cfg,
+                StreamId::new(1),
+                crate::ops::PurgeTarget::All,
+            )
+            .unwrap();
+        }
+        _ => panic!("unknown ops crash scenario: {scenario}"),
+    }
+    panic!("ops scenario {scenario} completed without hitting crash point");
+}
+
+#[test]
+fn bounded_ops_active_segment_purge_recovers_across_footer_and_torn_removal_crashes() {
+    for (record_count, scenario, tight_limit, needed_limit, max_epoch, seg_bytes) in [
+        (
+            2_usize,
+            "active_purge_2",
+            922_u64,
+            1_002_u64,
+            256_u64,
+            512_u64,
+        ),
+        (
+            100_usize,
+            "active_purge_100",
+            4_948_u64,
+            5_028_u64,
+            8 * 1024,
+            16 * 1024,
+        ),
+    ] {
+        let base_dir = TempDir::new().unwrap();
+        {
+            let setup_cfg = Config::new(base_dir.path(), Capacity::Unbounded)
+                .with_max_epoch_bytes(max_epoch)
+                .with_segment_bytes(seg_bytes)
+                .with_max_release_records(1)
+                .with_max_commit_bytes(max_epoch);
+            let mut storage = Storage::open(setup_cfg).unwrap();
+            let records = (0..record_count)
+                .map(|idx| Record::new(Bytes::from(vec![(idx & 0xff) as u8])))
+                .collect::<Vec<_>>();
+            storage
+                .append_group(vec![AppendUnit {
+                    stream_id: StreamId::new(1),
+                    records,
+                }])
+                .unwrap();
+            let stats = storage.storage_stats().unwrap();
+            assert_eq!(
+                stats.actual_file_bytes + stats.maintenance_headroom_bytes,
+                tight_limit
+            );
+        }
+
+        let make_cfg = |root: &Path, total_bytes: u64| {
+            Config::new(
+                root,
+                Capacity::Bounded {
+                    total_bytes,
+                    when_full: FullPolicy::RejectNew,
+                },
+            )
+            .with_max_epoch_bytes(max_epoch)
+            .with_segment_bytes(seg_bytes)
+            .with_max_release_records(1)
+            .with_max_commit_bytes(max_epoch)
+        };
+
+        // 1. Crash Image C1: footer persisted on active segment, neither manifest frame written.
+        {
+            let copy = TempDir::new().unwrap();
+            copy_root_tree(base_dir.path(), copy.path());
+            spawn_ops_crash_child(
+                copy.path(),
+                scenario,
+                needed_limit,
+                "segment.seal.after_data_sync",
+                None,
+                None,
+            );
+            let inspection = crate::ops::inspect(copy.path()).unwrap();
+            assert!(inspection.raw_disk_bytes <= needed_limit);
+            assert_eq!(inspection.pending_repairs.unpublished_segment_seals, 1);
+
+            let recovered = Storage::open(make_cfg(copy.path(), needed_limit)).unwrap();
+            assert_eq!(recovered.recovery_stats().completed_segment_seals, 1);
+            assert_eq!(
+                recovered.stream_stats(StreamId::new(1)).pending_records,
+                record_count as u64
+            );
+        }
+
+        // 2. Crash Image C2: complete SegmentSealed frame + torn SegmentRemoved frame.
+        {
+            let copy = TempDir::new().unwrap();
+            copy_root_tree(base_dir.path(), copy.path());
+            spawn_ops_crash_child(
+                copy.path(),
+                scenario,
+                needed_limit,
+                "manifest.partial_second_frame",
+                None,
+                None,
+            );
+            let inspection = crate::ops::inspect(copy.path()).unwrap();
+            assert!(inspection.raw_disk_bytes <= needed_limit);
+            assert!(inspection.pending_repairs.repaired_manifest_tail_bytes > 0);
+
+            let recovered = Storage::open(make_cfg(copy.path(), needed_limit)).unwrap();
+            assert_eq!(recovered.recovery_stats().repaired_manifest_tails, 1);
+            assert_eq!(
+                recovered.stream_stats(StreamId::new(1)).pending_records,
+                record_count as u64
+            );
+        }
+
+        // 3. Crash Image C3: both frames synced, before segment file unlink.
+        {
+            let copy = TempDir::new().unwrap();
+            copy_root_tree(base_dir.path(), copy.path());
+            spawn_ops_crash_child(
+                copy.path(),
+                scenario,
+                needed_limit,
+                "ops.remove_segment.after_manifest_sync",
+                None,
+                None,
+            );
+            let seg_file = segment_path(&copy.path().join(files::SEGMENTS_DIRECTORY), 0);
+            assert!(seg_file.exists());
+            let inspection = crate::ops::inspect(copy.path()).unwrap();
+            assert!(inspection.raw_disk_bytes <= needed_limit);
+            assert_eq!(inspection.pending_repairs.unlinked_removed_segments, 1);
+
+            let recovered = Storage::open(make_cfg(copy.path(), needed_limit)).unwrap();
+            assert_eq!(recovered.recovery_stats().completed_segment_deletions, 1);
+            assert_eq!(recovered.stream_stats(StreamId::new(1)).pending_records, 0);
+        }
+    }
+}
+
+#[test]
+fn bounded_ops_sealed_segment_purge_recovers_before_unlink_preserving_other_streams() {
+    let base_dir = TempDir::new().unwrap();
+    let root = base_dir.path();
+
+    // Put 1 one-byte record for stream 1 in segment 0, roll over, and put 1 one-byte record each
+    // for streams 2..=31 in active segment 1 (`7,343` B reopen budget).
+    {
+        let mut storage = Storage::open(
+            Config::new(root, Capacity::Unbounded)
+                .with_max_epoch_bytes(256)
+                .with_segment_bytes(352)
+                .with_max_release_records(1)
+                .with_max_commit_bytes(256),
+        )
+        .unwrap();
+        storage
+            .append_group(vec![AppendUnit {
+                stream_id: StreamId::new(1),
+                records: vec![Record::new(Bytes::from_static(b"x"))],
+            }])
+            .unwrap();
+    }
+    {
+        let mut storage = Storage::open(
+            Config::new(root, Capacity::Unbounded)
+                .with_max_epoch_bytes(200)
+                .with_segment_bytes(300)
+                .with_max_release_records(1)
+                .with_max_commit_bytes(200),
+        )
+        .unwrap();
+        storage
+            .append_group(vec![AppendUnit {
+                stream_id: StreamId::new(2),
+                records: vec![Record::new(Bytes::from_static(b"y"))],
+            }])
+            .unwrap();
+    }
+    let exact_reopen_bytes = {
+        let mut storage = Storage::open(
+            Config::new(root, Capacity::Unbounded)
+                .with_max_epoch_bytes(4 * 1024)
+                .with_segment_bytes(16 * 1024)
+                .with_max_release_records(1)
+                .with_max_commit_bytes(4 * 1024),
+        )
+        .unwrap();
+        for s in 3_u64..=31 {
+            storage
+                .append_group(vec![AppendUnit {
+                    stream_id: StreamId::new(s),
+                    records: vec![Record::new(Bytes::from(vec![(s & 0xff) as u8]))],
+                }])
+                .unwrap();
+        }
+        let st = storage.storage_stats().unwrap();
+        st.actual_file_bytes + st.maintenance_headroom_bytes
+    };
+    assert_eq!(exact_reopen_bytes, 7_343);
+
+    spawn_ops_crash_child(
+        root,
+        "sealed_purge_31",
+        exact_reopen_bytes,
+        "ops.remove_segment.after_manifest_sync",
+        None,
+        None,
+    );
+
+    let seg0_path = segment_path(&root.join(files::SEGMENTS_DIRECTORY), 0);
+    assert!(seg0_path.exists(), "segment 0 must still await unlink");
+    let inspection = crate::ops::inspect(root).unwrap();
+    assert!(
+        inspection.raw_disk_bytes <= exact_reopen_bytes,
+        "coexisting bytes {} exceeded {}",
+        inspection.raw_disk_bytes,
+        exact_reopen_bytes
+    );
+    assert_eq!(inspection.pending_repairs.unlinked_removed_segments, 1);
+
+    let bounded_cfg = Config::new(
+        root,
+        Capacity::Bounded {
+            total_bytes: exact_reopen_bytes,
+            when_full: FullPolicy::RejectNew,
+        },
+    )
+    .with_max_epoch_bytes(4 * 1024)
+    .with_segment_bytes(16 * 1024)
+    .with_max_release_records(1)
+    .with_max_commit_bytes(4 * 1024);
+
+    let recovered = Storage::open(bounded_cfg).unwrap();
+    assert_eq!(recovered.recovery_stats().completed_segment_deletions, 1);
+    assert!(!seg0_path.exists());
+    assert_eq!(recovered.stream_stats(StreamId::new(1)).pending_records, 0);
+    assert_eq!(recovered.stream_highwater(StreamId::new(1)), Some(0));
+
+    let snap2 = recovered
+        .read(StreamId::new(2), ReadLimits::new(2, 64))
+        .unwrap()
+        .unwrap();
+    assert_eq!(snap2.len(), 1);
+    assert_eq!(snap2[0].payload, Bytes::from_static(b"y"));
+    for s in 3_u64..=31 {
+        let snap = recovered
+            .read(StreamId::new(s), ReadLimits::new(2, 64))
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].payload, Bytes::from(vec![(s & 0xff) as u8]));
+    }
+}
+
+#[test]
+fn bounded_ops_interrupted_multi_batch_purge_stays_within_capacity_and_reopens() {
+    let base_dir = TempDir::new().unwrap();
+    {
+        let mut storage = Storage::open(
+            Config::new(base_dir.path(), Capacity::Unbounded)
+                .with_max_epoch_bytes(8 * 1024)
+                .with_segment_bytes(16 * 1024)
+                .with_max_release_records(1)
+                .with_max_commit_bytes(8 * 1024),
+        )
+        .unwrap();
+        let records = (0_u8..100)
+            .map(|idx| Record::new(Bytes::from(vec![idx])))
+            .collect::<Vec<_>>();
+        storage
+            .append_group(vec![AppendUnit {
+                stream_id: StreamId::new(1),
+                records,
+            }])
+            .unwrap();
+        let st = storage.storage_stats().unwrap();
+        assert_eq!(st.actual_file_bytes, 4_396);
+        assert_eq!(st.maintenance_headroom_bytes, 552);
+    }
+
+    let make_cfg = |root: &Path, total_bytes: u64| {
+        Config::new(
+            root,
+            Capacity::Bounded {
+                total_bytes,
+                when_full: FullPolicy::RejectNew,
+            },
+        )
+        .with_max_epoch_bytes(8 * 1024)
+        .with_segment_bytes(16 * 1024)
+        .with_max_release_records(1)
+        .with_max_commit_bytes(8 * 1024)
+    };
+
+    // Rejects at 4,948 and 5,139 before the first release, reporting exact 5,140 B working space.
+    for insufficient in [4_948_u64, 5_139_u64] {
+        let err = crate::ops::purge_stream_with_config(
+            make_cfg(base_dir.path(), insufficient),
+            StreamId::new(1),
+            crate::ops::PurgeTarget::OldestRecords(95),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::ExceedsCapacity {
+                needed_bytes: 5_140,
+                total_bytes
+            } if total_bytes == insufficient
+        ));
+    }
+
+    // 1. Interrupt worker right after the 90th durable release batch at 5,140 B.
+    {
+        let copy = TempDir::new().unwrap();
+        copy_root_tree(base_dir.path(), copy.path());
+        spawn_ops_crash_child(
+            copy.path(),
+            "partial_purge_95",
+            5_140,
+            "ops.release.after_manifest_sync",
+            None,
+            Some(90),
+        );
+
+        let inspection = crate::ops::inspect(copy.path()).unwrap();
+        assert_eq!(inspection.pending_records, 10);
+        assert!(
+            inspection.actual_file_bytes <= 5_140,
+            "intermediate canonical bytes {} exceeded 5,140",
+            inspection.actual_file_bytes
+        );
+        assert!(
+            inspection.raw_disk_bytes <= 5_140,
+            "intermediate raw bytes {} exceeded 5,140",
+            inspection.raw_disk_bytes
+        );
+
+        // Ordinary reopen at 5,140 B must succeed and see sequences 90..100!
+        {
+            let reopened = Storage::open(make_cfg(copy.path(), 5_140)).unwrap();
+            let snap = reopened
+                .read(StreamId::new(1), ReadLimits::new(16, 1024))
+                .unwrap()
+                .unwrap();
+            assert_eq!(snap.len(), 10);
+            assert_eq!(snap[0].payload, Bytes::from_static(&[90]));
+            assert_eq!(snap[9].payload, Bytes::from_static(&[99]));
+        }
+
+        // Offline retry finishes purging the remaining 5 records of the 95-record request.
+        let retry = crate::ops::purge_stream_with_config(
+            make_cfg(copy.path(), 5_140),
+            StreamId::new(1),
+            crate::ops::PurgeTarget::OldestRecords(5),
+        )
+        .unwrap();
+        assert_eq!(retry.purged.records, 5);
+        assert_eq!(retry.remaining_pending_records, 5);
+
+        let reopened = Storage::open(make_cfg(copy.path(), 5_140)).unwrap();
+        assert_eq!(reopened.stream_stats(StreamId::new(1)).pending_records, 5);
+    }
+
+    // 2. Interrupt worker mid-compaction (after MANIFEST.chk rename, before MANIFEST.log reset).
+    {
+        let copy = TempDir::new().unwrap();
+        copy_root_tree(base_dir.path(), copy.path());
+        spawn_ops_crash_child(
+            copy.path(),
+            "partial_purge_95",
+            5_140,
+            "atomic_replace.after_directory_sync",
+            Some("MANIFEST.chk"),
+            Some(45),
+        );
+
+        let inspection = crate::ops::inspect(copy.path()).unwrap();
+        assert!(inspection.raw_disk_bytes <= 5_140);
+
+        let reopened = Storage::open(make_cfg(copy.path(), 5_140)).unwrap();
+        assert_eq!(reopened.stream_stats(StreamId::new(1)).pending_records, 55);
+    }
+}

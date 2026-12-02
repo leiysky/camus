@@ -204,11 +204,12 @@ repairing, and draining offline or snapshotted roots:
   `ops::dump_stream` / `ops::purge_stream` / `ops::purge_stream_with_config`)**:
   exports verified pending records for inspection or durably drops oldest
   pending records (`--records <n>`, `--bytes <n>`, or `--all`) without reading
-  payloads from disk, immediately reclaiming newly unpinned segments. Because a
-  partial purge that frees no segment adds a `Release` frame to `MANIFEST.log`,
-  bounded spools should pass their capacity configuration via
-  `ops::purge_stream_with_config` (or `--capacity-bytes <n>` on `camusctl
-  purge`) to preflight reopen headroom before mutating disk state.
+  payloads from disk, retiring wholly purged segments directly and scheduling
+  bounded manifest compactions across multi-batch purges. Bounded spools should
+  pass their capacity configuration via `ops::purge_stream_with_config` (or
+  `--capacity-bytes <n>` on `camusctl purge` / `camusctl repair`) so preflight
+  verifies peak coexisting file bytes and every intermediate crash/restart
+  boundary before mutating disk state.
 
 `camusctl` uses stable exit codes for automation: `0` on success, `1` on I/O or
 operational errors, `2` on invalid CLI arguments, `3` when an active writer

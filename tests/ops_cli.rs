@@ -500,6 +500,22 @@ async fn bounded_purge_preflights_partial_release_and_allows_reclaiming_purge() 
         reopened.shutdown().await.unwrap();
     }
 
+    // On an active segment, persisting the footer before/during `[SegmentSealed, SegmentRemoved]`
+    // produces crash states that recover with an added 80 B `SegmentSealed` frame (`922 + 80 = 1,002` B).
+    let err_all_tight =
+        ops::purge_stream_with_config(tight_cfg(), stream_id, PurgeTarget::All).unwrap_err();
+    assert!(matches!(
+        err_all_tight,
+        Error::ExceedsCapacity {
+            needed_bytes: 1_002,
+            total_bytes: 922
+        }
+    ));
+    assert_eq!(
+        fs::read(root.join("MANIFEST.log")).unwrap(),
+        manifest_before
+    );
+
     let cli_all = Command::new(bin())
         .arg("purge")
         .arg(root)
@@ -508,7 +524,7 @@ async fn bounded_purge_preflights_partial_release_and_allows_reclaiming_purge() 
             "1",
             "--all",
             "--capacity-bytes",
-            "922",
+            "1002",
             "--max-release-records",
             "1",
             "--json",
@@ -675,8 +691,10 @@ async fn bounded_repair_force_compact_preflights_before_rewriting_checkpoint() {
     let chk_before = fs::read(root.join("MANIFEST.chk")).unwrap();
     let log_before = fs::read(root.join("MANIFEST.log")).unwrap();
 
-    // Forced compaction would rewrite MANIFEST.chk from 80 B to 176 B (`1,018 > 1,010` B).
-    // `repair_with_config` must reject at preflight without modifying MANIFEST.chk or MANIFEST.log!
+    // Forced compaction rewrites MANIFEST.chk from 80 B to 176 B before resetting MANIFEST.log
+    // (128 B -> 40 B), so the intermediate crash boundary after renaming MANIFEST.chk requires
+    // `1,018 + 88 = 1,106` B (`> 1,010` B). `repair_with_config` must reject at preflight without
+    // modifying MANIFEST.chk or MANIFEST.log!
     let err = ops::repair_with_config(
         cfg_1010(),
         RepairOptions::new().with_compact_manifest(CompactMode::Force),
@@ -685,7 +703,7 @@ async fn bounded_repair_force_compact_preflights_before_rewriting_checkpoint() {
     assert!(matches!(
         err,
         Error::ExceedsCapacity {
-            needed_bytes: 1_018,
+            needed_bytes: 1_106,
             total_bytes: 1_010
         }
     ));
@@ -704,6 +722,133 @@ async fn bounded_repair_force_compact_preflights_before_rewriting_checkpoint() {
         .unwrap();
     assert_eq!(snapshot.len(), 1);
     assert_eq!(snapshot[0].id, second_id);
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bounded_multi_batch_purge_cli_reports_working_space_and_succeeds_at_reported_limit() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let stream_id = StreamId::new(1);
+
+    // 100 one-byte records in one active segment (`4,396 actual + 552 reserve = 4,948` B).
+    {
+        let setup_cfg = Config::new(root, Capacity::Unbounded)
+            .with_max_epoch_bytes(8 * 1024)
+            .with_segment_bytes(16 * 1024)
+            .with_max_release_records(1)
+            .with_max_commit_bytes(8 * 1024);
+        let log = Log::open(setup_cfg).await.unwrap();
+        let records = (0_u8..100)
+            .map(|idx| Record::new(Bytes::from(vec![idx])))
+            .collect::<Vec<_>>();
+        log.stream(stream_id).append_batch(records).await.unwrap();
+        let st = log.stats().storage;
+        assert_eq!(st.actual_file_bytes, 4_396);
+        assert_eq!(st.maintenance_headroom_bytes, 552);
+        log.shutdown().await.unwrap();
+    }
+
+    let bounded_cfg = |total_bytes: u64| {
+        Config::new(
+            root,
+            Capacity::Bounded {
+                total_bytes,
+                when_full: camus::FullPolicy::RejectNew,
+            },
+        )
+        .with_max_epoch_bytes(8 * 1024)
+        .with_segment_bytes(16 * 1024)
+        .with_max_release_records(1)
+        .with_max_commit_bytes(8 * 1024)
+    };
+
+    // Verify 4,948-byte reopen budget before purge.
+    {
+        let reopened = Log::open(bounded_cfg(4_948)).await.unwrap();
+        assert_eq!(reopened.stream(stream_id).stats().pending_records, 100);
+        reopened.shutdown().await.unwrap();
+    }
+
+    let chk_before = fs::read(root.join("MANIFEST.chk")).unwrap();
+    let log_before = fs::read(root.join("MANIFEST.log")).unwrap();
+
+    // Multi-batch partial purge (`--records 95`, `max_release_records=1`) requires 5,140 B across
+    // intermediate compactions; at 4,948 B it must reject before the first release!
+    let err_partial = ops::purge_stream_with_config(
+        bounded_cfg(4_948),
+        stream_id,
+        PurgeTarget::OldestRecords(95),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err_partial,
+        Error::ExceedsCapacity {
+            needed_bytes: 5_140,
+            total_bytes: 4_948
+        }
+    ));
+    assert_eq!(fs::read(root.join("MANIFEST.chk")).unwrap(), chk_before);
+    assert_eq!(fs::read(root.join("MANIFEST.log")).unwrap(), log_before);
+
+    // Full active-segment purge (`--all`) requires 5,028 B (`4,948 + 80` seal crash boundary).
+    let err_all =
+        ops::purge_stream_with_config(bounded_cfg(4_948), stream_id, PurgeTarget::All).unwrap_err();
+    assert!(matches!(
+        err_all,
+        Error::ExceedsCapacity {
+            needed_bytes: 5_028,
+            total_bytes: 4_948
+        }
+    ));
+    assert_eq!(fs::read(root.join("MANIFEST.chk")).unwrap(), chk_before);
+    assert_eq!(fs::read(root.join("MANIFEST.log")).unwrap(), log_before);
+
+    // Running `--records 95` via CLI at the reported 5,140 B working limit succeeds and keeps the
+    // root reopenable within 5,140 B!
+    let cli_partial = Command::new(bin())
+        .arg("purge")
+        .arg(root)
+        .args([
+            "--stream",
+            "1",
+            "--records",
+            "95",
+            "--capacity-bytes",
+            "5140",
+            "--max-release-records",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cli_partial.status.code(), Some(0));
+    let partial_out = String::from_utf8(cli_partial.stdout).unwrap();
+    assert!(partial_out.contains("\"purged_records\":95"));
+    assert!(partial_out.contains("\"remaining_pending_records\":5"));
+
+    {
+        let reopened = Log::open(bounded_cfg(5_140)).await.unwrap();
+        let snap = reopened
+            .stream(stream_id)
+            .read(ReadLimits::new(10, 64))
+            .await
+            .unwrap();
+        assert_eq!(snap.len(), 5);
+        assert_eq!(snap[0].payload, Bytes::from_static(&[95]));
+        assert_eq!(snap[4].payload, Bytes::from_static(&[99]));
+        reopened.shutdown().await.unwrap();
+    }
+
+    // Draining the remaining 5 records via `--all` at 5,140 B removes the segment and shrinks back
+    // well below the original 4,948 B budget.
+    let final_report =
+        ops::purge_stream_with_config(bounded_cfg(5_140), stream_id, PurgeTarget::All).unwrap();
+    assert_eq!(final_report.purged.records, 5);
+    assert_eq!(final_report.reclaimed.segments, 1);
+
+    let reopened = Log::open(bounded_cfg(4_948)).await.unwrap();
+    assert_eq!(reopened.stream(stream_id).stats().pending_records, 0);
     reopened.shutdown().await.unwrap();
 }
 
