@@ -574,10 +574,11 @@ pub fn repair(root: impl AsRef<Path>, options: RepairOptions) -> Result<RepairRe
     repair_with_config(Config::new(root.as_ref(), Capacity::Unbounded), options)
 }
 
-/// Runs [`repair`] after planning and preflighting that peak coexisting file
-/// bytes (including temporary checkpoint rewrites and segments awaiting unlink)
-/// and every intermediate crash/restart boundary satisfy `config`'s capacity
-/// and maintenance-headroom bounds before mutating maintenance state.
+/// Runs [`repair`] after completing format-v1 crash recovery on open and
+/// preflighting that peak coexisting file bytes (including temporary checkpoint
+/// rewrites and segments awaiting unlink) and every intermediate crash/restart
+/// boundary satisfy `config`'s capacity and maintenance-headroom bounds before
+/// executing the first planned maintenance step.
 pub fn repair_with_config(config: Config, options: RepairOptions) -> Result<RepairReport> {
     let mut storage = Storage::open_existing_for_ops_with_config(config, false)?;
     let plan = storage.plan_ops_maintenance(None, options.reclaim, options.compact_manifest)?;
@@ -627,9 +628,14 @@ pub fn purge_stream(
 /// Segments whose remaining unreleased records all belong to the selected purge
 /// are retired directly via `SegmentRemoved` (or `[SegmentSealed,
 /// SegmentRemoved]` on an active segment). Multi-batch partial-segment purges
-/// schedule bounded `MANIFEST` compactions as needed. If no execution schedule
+/// schedule bounded `MANIFEST` compactions as needed. Opening a crashed root
+/// still completes format-v1 crash recovery first; if no execution schedule
 /// fits `total_bytes`, returns [`Error::ExceedsCapacity`] reporting the minimum
-/// working capacity needed before writing any purge mutation to disk.
+/// working capacity needed before executing the first planned purge step.
+/// Relative targets ([`PurgeTarget::OldestRecords`] and
+/// [`PurgeTarget::OldestEncodedBytes`]) count from the current pending head, so
+/// callers retrying an interrupted purge should [`inspect`] remaining backlog
+/// first.
 pub fn purge_stream_with_config(
     config: Config,
     stream_id: StreamId,

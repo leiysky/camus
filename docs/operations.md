@@ -209,7 +209,11 @@ repairing, and draining offline or snapshotted roots:
   pass their capacity configuration via `ops::purge_stream_with_config` (or
   `--capacity-bytes <n>` on `camusctl purge` / `camusctl repair`) so preflight
   verifies peak coexisting file bytes and every intermediate crash/restart
-  boundary before mutating disk state.
+  boundary before executing the first planned purge or maintenance step (note
+  that opening a crashed root still completes format-v1 crash recovery first).
+  Because `--records <n>` and `--bytes <n>` count from the current pending head,
+  inspect progress via `camusctl inspect` before retrying an interrupted
+  relative purge.
 
 `camusctl` uses stable exit codes for automation: `0` on success, `1` on I/O or
 operational errors, `2` on invalid CLI arguments, `3` when an active writer
