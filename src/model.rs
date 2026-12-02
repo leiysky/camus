@@ -56,6 +56,15 @@ impl RootId {
     pub(crate) const fn to_bytes(self) -> [u8; Self::LEN] {
         self.0
     }
+
+    pub(crate) fn to_hex(self) -> String {
+        let mut out = String::with_capacity(Self::LEN * 2);
+        for byte in self.0 {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
 }
 
 impl fmt::Debug for RootId {

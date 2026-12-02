@@ -21,10 +21,9 @@ use files::{
     parse_segment_name, parse_segment_temporary_name, read_complete_file, segment_path,
     sync_directory, RootLock, CHECKPOINT_FILE, MANIFEST_LOG_FILE, ROOT_FILE, ROOT_TEMP_FILE,
 };
-use manifest::{checkpoint_from_state, ControlRecovery, Manifest};
-use segment::{
-    read_records_from_file, validate_removed_segment_header, PreparedEpoch, Segment, StoredRecord,
-};
+use manifest::{checkpoint_from_state, ControlRecovery, Manifest, ReadonlyControlRecovery};
+pub(crate) use segment::{read_records_from_file, verify_record_checksums_streaming, StoredRecord};
+use segment::{validate_removed_segment_header, PreparedEpoch, Segment};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::ops::Bound;
@@ -323,11 +322,44 @@ pub(crate) struct Storage {
 
 impl Storage {
     pub(crate) fn open(config: Config) -> Result<Self> {
+        Self::open_inner(config, true)
+    }
+
+    pub(crate) fn open_existing_for_ops(root: &Path) -> Result<Self> {
+        if !root.exists() {
+            return Err(Error::io(
+                "open storage root",
+                root,
+                DurabilityOutcome::NotApplicable,
+                std::io::Error::new(std::io::ErrorKind::NotFound, "storage root does not exist"),
+            ));
+        }
+        if !root.is_dir() {
+            return Err(Error::invalid_config(format!(
+                "root path is not a directory: {}",
+                root.display()
+            )));
+        }
+        if !has_any_camus_entry(root) {
+            let root_file = root.join(ROOT_FILE);
+            return Err(Error::io(
+                "open file",
+                &root_file,
+                DurabilityOutcome::NotApplicable,
+                std::io::Error::new(std::io::ErrorKind::NotFound, "ROOT file does not exist"),
+            ));
+        }
+        Self::open_inner(Config::new(root, Capacity::Unbounded), false)
+    }
+
+    fn open_inner(config: Config, allow_create: bool) -> Result<Self> {
         let started = Instant::now();
         config.validate()?;
-        ensure_root_directory(&config.root)?;
+        if allow_create {
+            ensure_root_directory(&config.root)?;
+        }
         let lock = acquire_lock(&config.root)?;
-        let initialized_temporaries = initialize_or_validate_root(&config.root)?;
+        let initialized_temporaries = initialize_or_validate_root(&config.root, allow_create)?;
         let root_path = config.root.join(ROOT_FILE);
         let root_bytes = read_complete_file(&root_path)?;
         let root = RootSuperblock::decode(&root_bytes)
@@ -351,6 +383,80 @@ impl Storage {
         storage.sync_published_stats()?;
         storage.state_changed = false;
         Ok(storage)
+    }
+
+    pub(crate) const fn recovery(&self) -> RecoveryStats {
+        self.recovery
+    }
+
+    pub(crate) fn stream_stats_snapshot(&self, stream_id: StreamId) -> StreamStats {
+        self.published
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .streams
+            .get(&stream_id)
+            .map_or_else(StreamStats::default, PublishedStreamState::stats)
+    }
+
+    pub(crate) fn compact_manifest_for_ops(&mut self, force: bool) -> Result<bool> {
+        if !self.manifest_has_uncompacted_frames() {
+            return Ok(false);
+        }
+        if !force {
+            let current_control_bytes = self.manifest.control_file_len()?;
+            let exact_checkpoint_bytes = self.exact_checkpoint_bytes_current()?;
+            let compacted_control_bytes = exact_checkpoint_bytes
+                .checked_add(MANIFEST_LOG_HEADER_LEN)
+                .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
+            if compacted_control_bytes > current_control_bytes {
+                return Ok(false);
+            }
+        }
+        self.compact_manifest()?;
+        self.sync_published_stats()?;
+        Ok(true)
+    }
+
+    fn exact_checkpoint_bytes_current(&self) -> Result<u64> {
+        let segments = self
+            .segments
+            .iter()
+            .map(|(segment_id, segment)| {
+                (
+                    *segment_id,
+                    CheckpointSegment {
+                        lifecycle: segment
+                            .footer
+                            .map_or(SegmentLifecycle::Active, SegmentLifecycle::Sealed),
+                        record_count: u64::try_from(segment.record_count())
+                            .expect("segment record count fits u64"),
+                        releases: ReleaseEncoding::from_flags(&segment.released),
+                    },
+                )
+            })
+            .collect();
+        let stream_highwaters = self
+            .streams
+            .iter()
+            .filter_map(|(stream_id, stream)| stream.highwater.map(|value| (*stream_id, value)))
+            .collect();
+        let checkpoint = checkpoint_from_state(
+            self.root_id,
+            self.manifest.last_seq,
+            self.next_segment_id,
+            stream_highwaters,
+            segments,
+        );
+        let encoded = checkpoint.encode().map_err(|error| {
+            Error::corruption(self.config.root.join(CHECKPOINT_FILE), 0, error.to_string())
+        })?;
+        u64::try_from(encoded.len()).map_err(|_| {
+            Error::corruption(
+                self.config.root.join(CHECKPOINT_FILE),
+                0,
+                "checkpoint length does not fit u64",
+            )
+        })
     }
 
     pub(crate) fn published(&self) -> Arc<RwLock<PublishedState>> {
@@ -636,267 +742,24 @@ impl Storage {
 
     fn rebuild_indexes(
         &mut self,
-        mut scanned_records: BTreeMap<u64, Vec<StoredRecord>>,
+        scanned_records: BTreeMap<u64, Vec<StoredRecord>>,
         checkpoint_stream_highwaters: &BTreeMap<StreamId, u64>,
         durable_stream_highwaters: &BTreeMap<StreamId, u64>,
         control_segments: &BTreeMap<u64, manifest::ControlSegment>,
         removed_segments: &BTreeMap<u64, SegmentRemovedBody>,
         releases: &[ReleaseBody],
     ) -> Result<()> {
-        for (stream_id, highwater) in checkpoint_stream_highwaters {
-            self.streams.insert(
-                *stream_id,
-                StreamState {
-                    highwater: Some(*highwater),
-                    persisted_highwater: Some(*highwater),
-                    ..StreamState::default()
-                },
-            );
-        }
-
-        let mut baseline_counts = BTreeMap::new();
-        for (segment_id, segment) in &mut self.segments {
-            let control_segment = control_segments.get(segment_id);
-            let baseline = control_segment
-                .and_then(|segment| segment.checkpoint_record_count)
-                .unwrap_or(0);
-            let record_count = u64::try_from(segment.record_count()).map_err(|_| {
-                Error::corruption(&segment.path, 0, "segment record count does not fit u64")
-            })?;
-            if baseline > record_count
-                || (baseline != 0 && !segment.has_checkpoint_boundary(baseline))
-            {
-                return Err(Error::corruption(
-                    &segment.path,
-                    0,
-                    "checkpoint record boundary does not match an epoch boundary",
-                ));
-            }
-            if control_segment.is_some_and(|entry| {
-                matches!(entry.lifecycle, SegmentLifecycle::Sealed(_))
-                    && entry.checkpoint_record_count.is_some()
-                    && baseline != record_count
-            }) {
-                return Err(Error::corruption(
-                    &segment.path,
-                    0,
-                    "checkpoint-sealed segment gained records after its checkpoint boundary",
-                ));
-            }
-            if let Some(encoding) =
-                control_segment.and_then(|segment| segment.checkpoint_releases.as_ref())
-            {
-                let flags = encoding.to_flags(baseline).map_err(|error| {
-                    Error::corruption(
-                        &segment.path,
-                        0,
-                        format!("invalid checkpoint release state: {error}"),
-                    )
-                })?;
-                for (slot, released) in segment.released.iter_mut().zip(flags) {
-                    *slot = released;
-                }
-            }
-            baseline_counts.insert(*segment_id, baseline);
-        }
-
-        let all_ids = self
-            .segments
-            .keys()
-            .copied()
-            .chain(removed_segments.keys().copied())
-            .collect::<BTreeSet<_>>();
-        let mut identities = BTreeSet::new();
-        let mut locations = BTreeMap::new();
-        let mut baseline_last = BTreeMap::new();
-        for segment_id in all_ids {
-            if let Some(segment) = self.segments.get(&segment_id) {
-                let path = segment.path.clone();
-                let records = &scanned_records[&segment_id];
-                let baseline = baseline_counts[&segment_id];
-                for (ordinal, record) in records.iter().enumerate() {
-                    if !identities.insert((record.stream_id, record.sequence)) {
-                        return Err(Error::corruption(
-                            &path,
-                            record.descriptor_offset,
-                            "duplicate stream sequence",
-                        ));
-                    }
-                    locations.insert(
-                        (record.stream_id, record.sequence),
-                        RecordPointer {
-                            segment_id,
-                            ordinal,
-                        },
-                    );
-                    if u64::try_from(ordinal).expect("usize fits u64") < baseline {
-                        let highwater = self
-                            .streams
-                            .get(&record.stream_id)
-                            .and_then(|stream| stream.highwater)
-                            .ok_or_else(|| {
-                                Error::corruption(
-                                    &path,
-                                    record.descriptor_offset,
-                                    "checkpoint-baseline record belongs to an unknown stream",
-                                )
-                            })?;
-                        if record.sequence > highwater {
-                            return Err(Error::corruption(
-                                &path,
-                                record.descriptor_offset,
-                                "checkpoint-baseline record exceeds stream high-water",
-                            ));
-                        }
-                        if baseline_last
-                            .insert(record.stream_id, record.sequence)
-                            .is_some_and(|previous| previous >= record.sequence)
-                        {
-                            return Err(Error::corruption(
-                                &path,
-                                record.descriptor_offset,
-                                "checkpoint-baseline stream sequences are not increasing",
-                            ));
-                        }
-                    } else {
-                        self.advance_recovered_sequence(
-                            record.stream_id,
-                            record.sequence,
-                            &path,
-                            record.descriptor_offset,
-                        )?;
-                    }
-                    self.streams
-                        .entry(record.stream_id)
-                        .or_default()
-                        .last_segment_id = Some(segment_id);
-                }
-            }
-            if let Some(removed) = removed_segments.get(&segment_id) {
-                for highwater in &removed.highwaters {
-                    let stream = self.streams.entry(highwater.stream_id).or_default();
-                    let expected = stream.highwater.map_or(0, |value| value.saturating_add(1));
-                    if stream.highwater == Some(u64::MAX) || highwater.sequence < expected {
-                        return Err(Error::corruption(
-                            self.manifest.path(),
-                            0,
-                            "removed-segment high-water does not advance recovered sequence",
-                        ));
-                    }
-                    stream.highwater = Some(highwater.sequence);
-                    stream.persisted_highwater = Some(highwater.sequence);
-                }
-            }
-        }
-
-        for release in releases {
-            let highwater = self
-                .streams
-                .get(&release.stream_id)
-                .and_then(|stream| stream.highwater)
-                .ok_or_else(|| {
-                    Error::corruption(
-                        self.manifest.path(),
-                        0,
-                        "Release references a stream with no durable sequence",
-                    )
-                })?;
-            for range in &release.ranges {
-                let end = range.end().map_err(|error| {
-                    Error::corruption(self.manifest.path(), 0, error.to_string())
-                })?;
-                if end > highwater {
-                    return Err(Error::corruption(
-                        self.manifest.path(),
-                        0,
-                        "Release references an unknown future record",
-                    ));
-                }
-                for sequence in range.start..=end {
-                    if let Some(pointer) = locations.get(&(release.stream_id, sequence)) {
-                        self.segments
-                            .get_mut(&pointer.segment_id)
-                            .expect("recovered record segment exists")
-                            .released[pointer.ordinal] = true;
-                    }
-                }
-            }
-        }
-
-        let mut published_streams = BTreeMap::<StreamId, PublishedStreamState>::new();
-        let mut published_segments = BTreeMap::<u64, ReadableSegment>::new();
-        for (segment_id, segment) in &self.segments {
-            let records = scanned_records
-                .remove(segment_id)
-                .expect("scanned segment records exist");
-            for (ordinal, record) in records.iter().enumerate() {
-                let stream = self.streams.entry(record.stream_id).or_default();
-                if stream
-                    .highwater
-                    .is_none_or(|highwater| record.sequence > highwater)
-                {
-                    return Err(Error::corruption(
-                        &segment.path,
-                        record.descriptor_offset,
-                        "record exceeds recovered stream high-water",
-                    ));
-                }
-                if !segment.released[ordinal] {
-                    let payload_offset = record.payload_offset(&segment.path)?;
-                    let pub_stream = published_streams.entry(record.stream_id).or_default();
-                    pub_stream.pending.insert(
-                        record.sequence,
-                        RecordPointer {
-                            segment_id: *segment_id,
-                            ordinal,
-                        },
-                    );
-                    pub_stream.pending_payload_bytes = pub_stream
-                        .pending_payload_bytes
-                        .checked_add(record.payload_len)
-                        .ok_or_else(|| {
-                            Error::corruption(
-                                &segment.path,
-                                payload_offset,
-                                "pending payload byte count overflow",
-                            )
-                        })?;
-                }
-            }
-            published_segments.insert(
-                *segment_id,
-                ReadableSegment {
-                    path: segment.path.clone(),
-                    file: segment.file.clone(),
-                    records,
-                },
-            );
-        }
-
-        for (stream_id, persisted) in durable_stream_highwaters {
-            let stream = self.streams.entry(*stream_id).or_default();
-            if stream.highwater.is_none_or(|current| current < *persisted) {
-                return Err(Error::corruption(
-                    self.manifest.path(),
-                    0,
-                    "manifest high-water exceeds recovered sequence evidence",
-                ));
-            }
-            if stream
-                .persisted_highwater
-                .is_none_or(|current| current < *persisted)
-            {
-                stream.persisted_highwater = Some(*persisted);
-            }
-        }
-
-        let mut known_streams = Vec::new();
-        for (&stream_id, stream) in &self.streams {
-            if let Some(highwater) = stream.highwater {
-                known_streams.push(stream_id);
-                published_streams.entry(stream_id).or_default().highwater = Some(highwater);
-            }
-        }
+        let (published_segments, published_streams, known_streams) = rebuild_recovered_indexes(
+            &mut self.segments,
+            &mut self.streams,
+            scanned_records,
+            self.manifest.path(),
+            checkpoint_stream_highwaters,
+            durable_stream_highwaters,
+            control_segments,
+            removed_segments,
+            releases,
+        )?;
         let mut published = self
             .published
             .write()
@@ -904,31 +767,6 @@ impl Storage {
         published.segments = published_segments;
         published.streams = published_streams;
         published.known_streams = known_streams;
-        Ok(())
-    }
-
-    fn advance_recovered_sequence(
-        &mut self,
-        stream_id: StreamId,
-        sequence: u64,
-        path: &Path,
-        offset: u64,
-    ) -> Result<()> {
-        let stream = self.streams.entry(stream_id).or_default();
-        let expected = match stream.highwater {
-            Some(value) => value.checked_add(1).ok_or_else(|| {
-                Error::corruption(path, offset, "record follows exhausted stream high-water")
-            })?,
-            None => 0,
-        };
-        if sequence != expected {
-            return Err(Error::corruption(
-                path,
-                offset,
-                format!("stream sequence {sequence}, expected {expected}"),
-            ));
-        }
-        stream.highwater = Some(sequence);
         Ok(())
     }
 
@@ -1277,6 +1115,87 @@ impl Storage {
         self.maybe_compact_manifest()?;
         self.sync_published_stats()?;
         Ok(())
+    }
+
+    pub(crate) fn purge_stream_oldest_records(
+        &mut self,
+        stream_id: StreamId,
+        max_records: u64,
+    ) -> Result<EvictReport> {
+        if max_records == 0 {
+            return Ok(EvictReport::default());
+        }
+        let mut total_report = EvictReport::default();
+        while total_report.records < max_records {
+            let remaining = max_records - total_report.records;
+            let batch_limit = usize::try_from(remaining)
+                .unwrap_or(usize::MAX)
+                .min(self.config.max_release_records.min(4_096));
+            let (sequences, payload_bytes, encoded_bytes) = {
+                let published = self
+                    .published
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(stream) = published.streams.get(&stream_id) else {
+                    break;
+                };
+                let mut sequences = Vec::new();
+                let mut payload_bytes = 0_u64;
+                let mut encoded_bytes = 0_u64;
+                for (&sequence, &pointer) in stream.pending.iter().take(batch_limit) {
+                    let segment = published.segments.get(&pointer.segment_id).ok_or_else(|| {
+                        Error::corruption(
+                            &self.segments_directory,
+                            0,
+                            "pending index points to missing segment",
+                        )
+                    })?;
+                    let record =
+                        segment
+                            .records
+                            .get(pointer.ordinal)
+                            .copied()
+                            .ok_or_else(|| {
+                                Error::corruption(
+                                    &segment.path,
+                                    0,
+                                    "pending index points outside segment records",
+                                )
+                            })?;
+                    let record_encoded = record.encoded_bytes(&segment.path)?;
+                    sequences.push(sequence);
+                    payload_bytes = payload_bytes.saturating_add(record.payload_len);
+                    encoded_bytes = encoded_bytes.saturating_add(record_encoded);
+                }
+                (sequences, payload_bytes, encoded_bytes)
+            };
+            if sequences.is_empty() {
+                break;
+            }
+            let ranges = coalesce_sequences(&sequences);
+            self.append_manifest_group(
+                &[ManifestBody::Release(ReleaseBody { stream_id, ranges })],
+                DurabilityOutcome::Unknown,
+            )?;
+            let evicted_records = u64::try_from(sequences.len()).unwrap_or(u64::MAX);
+            self.maintenance.evicted_records = self
+                .maintenance
+                .evicted_records
+                .saturating_add(evicted_records);
+            self.maintenance.evicted_payload_bytes = self
+                .maintenance
+                .evicted_payload_bytes
+                .saturating_add(payload_bytes);
+            self.apply_pending_removals(&[(stream_id, sequences)], true);
+            self.maybe_compact_manifest()?;
+            total_report.records = total_report.records.saturating_add(evicted_records);
+            total_report.payload_bytes = total_report.payload_bytes.saturating_add(payload_bytes);
+            total_report.encoded_bytes = total_report.encoded_bytes.saturating_add(encoded_bytes);
+        }
+        if total_report.records > 0 {
+            self.sync_published_stats()?;
+        }
+        Ok(total_report)
     }
 
     pub(crate) fn evict_stream_oldest(
@@ -2358,7 +2277,22 @@ impl Storage {
     }
 }
 
-fn initialize_or_validate_root(root: &Path) -> Result<u64> {
+fn has_any_camus_entry(root: &Path) -> bool {
+    [
+        files::LOCK_FILE,
+        ROOT_FILE,
+        ROOT_TEMP_FILE,
+        CHECKPOINT_FILE,
+        files::CHECKPOINT_TEMP_FILE,
+        MANIFEST_LOG_FILE,
+        files::MANIFEST_LOG_TEMP_FILE,
+        files::SEGMENTS_DIRECTORY,
+    ]
+    .iter()
+    .any(|name| root.join(name).exists())
+}
+
+fn initialize_or_validate_root(root: &Path, allow_create: bool) -> Result<u64> {
     let path = root.join(ROOT_FILE);
     if path.exists() {
         return Ok(0);
@@ -2390,6 +2324,14 @@ fn initialize_or_validate_root(root: &Path) -> Result<u64> {
             "ROOT is missing while canonical manifest state exists",
         ));
     }
+    if !allow_create {
+        return Err(Error::io(
+            "open file",
+            &path,
+            DurabilityOutcome::NotApplicable,
+            std::io::Error::new(std::io::ErrorKind::NotFound, "ROOT file does not exist"),
+        ));
+    }
     let removed_temporaries = remove_root_temporaries(root)?;
     let root_id = RootId::random().map_err(|error| {
         Error::io(
@@ -2406,6 +2348,744 @@ fn initialize_or_validate_root(root: &Path) -> Result<u64> {
         DurabilityOutcome::Unknown,
     )?;
     Ok(removed_temporaries)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn rebuild_recovered_indexes(
+    segments: &mut BTreeMap<u64, Segment>,
+    streams: &mut BTreeMap<StreamId, StreamState>,
+    mut scanned_records: BTreeMap<u64, Vec<StoredRecord>>,
+    manifest_path: &Path,
+    checkpoint_stream_highwaters: &BTreeMap<StreamId, u64>,
+    durable_stream_highwaters: &BTreeMap<StreamId, u64>,
+    control_segments: &BTreeMap<u64, manifest::ControlSegment>,
+    removed_segments: &BTreeMap<u64, SegmentRemovedBody>,
+    releases: &[ReleaseBody],
+) -> Result<(
+    BTreeMap<u64, ReadableSegment>,
+    BTreeMap<StreamId, PublishedStreamState>,
+    Vec<StreamId>,
+)> {
+    for (stream_id, highwater) in checkpoint_stream_highwaters {
+        streams.insert(
+            *stream_id,
+            StreamState {
+                highwater: Some(*highwater),
+                persisted_highwater: Some(*highwater),
+                ..StreamState::default()
+            },
+        );
+    }
+
+    let mut baseline_counts = BTreeMap::new();
+    for (segment_id, segment) in segments.iter_mut() {
+        let control_segment = control_segments.get(segment_id);
+        let baseline = control_segment
+            .and_then(|segment| segment.checkpoint_record_count)
+            .unwrap_or(0);
+        let record_count = u64::try_from(segment.record_count()).map_err(|_| {
+            Error::corruption(&segment.path, 0, "segment record count does not fit u64")
+        })?;
+        if baseline > record_count || (baseline != 0 && !segment.has_checkpoint_boundary(baseline))
+        {
+            return Err(Error::corruption(
+                &segment.path,
+                0,
+                "checkpoint record boundary does not match an epoch boundary",
+            ));
+        }
+        if control_segment.is_some_and(|entry| {
+            matches!(entry.lifecycle, SegmentLifecycle::Sealed(_))
+                && entry.checkpoint_record_count.is_some()
+                && baseline != record_count
+        }) {
+            return Err(Error::corruption(
+                &segment.path,
+                0,
+                "checkpoint-sealed segment gained records after its checkpoint boundary",
+            ));
+        }
+        if let Some(encoding) =
+            control_segment.and_then(|segment| segment.checkpoint_releases.as_ref())
+        {
+            let flags = encoding.to_flags(baseline).map_err(|error| {
+                Error::corruption(
+                    &segment.path,
+                    0,
+                    format!("invalid checkpoint release state: {error}"),
+                )
+            })?;
+            for (slot, released) in segment.released.iter_mut().zip(flags) {
+                *slot = released;
+            }
+        }
+        baseline_counts.insert(*segment_id, baseline);
+    }
+
+    let all_ids = segments
+        .keys()
+        .copied()
+        .chain(removed_segments.keys().copied())
+        .collect::<BTreeSet<_>>();
+    let mut identities = BTreeSet::new();
+    let mut locations = BTreeMap::new();
+    let mut baseline_last = BTreeMap::new();
+    for segment_id in all_ids {
+        if let Some(segment) = segments.get(&segment_id) {
+            let path = segment.path.clone();
+            let records = &scanned_records[&segment_id];
+            let baseline = baseline_counts[&segment_id];
+            for (ordinal, record) in records.iter().enumerate() {
+                if !identities.insert((record.stream_id, record.sequence)) {
+                    return Err(Error::corruption(
+                        &path,
+                        record.descriptor_offset,
+                        "duplicate stream sequence",
+                    ));
+                }
+                locations.insert(
+                    (record.stream_id, record.sequence),
+                    RecordPointer {
+                        segment_id,
+                        ordinal,
+                    },
+                );
+                if u64::try_from(ordinal).expect("usize fits u64") < baseline {
+                    let highwater = streams
+                        .get(&record.stream_id)
+                        .and_then(|stream| stream.highwater)
+                        .ok_or_else(|| {
+                            Error::corruption(
+                                &path,
+                                record.descriptor_offset,
+                                "checkpoint-baseline record belongs to an unknown stream",
+                            )
+                        })?;
+                    if record.sequence > highwater {
+                        return Err(Error::corruption(
+                            &path,
+                            record.descriptor_offset,
+                            "checkpoint-baseline record exceeds stream high-water",
+                        ));
+                    }
+                    if baseline_last
+                        .insert(record.stream_id, record.sequence)
+                        .is_some_and(|previous| previous >= record.sequence)
+                    {
+                        return Err(Error::corruption(
+                            &path,
+                            record.descriptor_offset,
+                            "checkpoint-baseline stream sequences are not increasing",
+                        ));
+                    }
+                } else {
+                    advance_recovered_sequence_map(
+                        streams,
+                        record.stream_id,
+                        record.sequence,
+                        &path,
+                        record.descriptor_offset,
+                    )?;
+                }
+                streams.entry(record.stream_id).or_default().last_segment_id = Some(segment_id);
+            }
+        }
+        if let Some(removed) = removed_segments.get(&segment_id) {
+            for highwater in &removed.highwaters {
+                let stream = streams.entry(highwater.stream_id).or_default();
+                let expected = stream.highwater.map_or(0, |value| value.saturating_add(1));
+                if stream.highwater == Some(u64::MAX) || highwater.sequence < expected {
+                    return Err(Error::corruption(
+                        manifest_path,
+                        0,
+                        "removed-segment high-water does not advance recovered sequence",
+                    ));
+                }
+                stream.highwater = Some(highwater.sequence);
+                stream.persisted_highwater = Some(highwater.sequence);
+            }
+        }
+    }
+
+    for release in releases {
+        let highwater = streams
+            .get(&release.stream_id)
+            .and_then(|stream| stream.highwater)
+            .ok_or_else(|| {
+                Error::corruption(
+                    manifest_path,
+                    0,
+                    "Release references a stream with no durable sequence",
+                )
+            })?;
+        for range in &release.ranges {
+            let end = range
+                .end()
+                .map_err(|error| Error::corruption(manifest_path, 0, error.to_string()))?;
+            if end > highwater {
+                return Err(Error::corruption(
+                    manifest_path,
+                    0,
+                    "Release references an unknown future record",
+                ));
+            }
+            for sequence in range.start..=end {
+                if let Some(pointer) = locations.get(&(release.stream_id, sequence)) {
+                    segments
+                        .get_mut(&pointer.segment_id)
+                        .expect("recovered record segment exists")
+                        .released[pointer.ordinal] = true;
+                }
+            }
+        }
+    }
+
+    let mut published_streams = BTreeMap::<StreamId, PublishedStreamState>::new();
+    let mut published_segments = BTreeMap::<u64, ReadableSegment>::new();
+    for (segment_id, segment) in segments.iter() {
+        let records = scanned_records
+            .remove(segment_id)
+            .expect("scanned segment records exist");
+        for (ordinal, record) in records.iter().enumerate() {
+            let stream = streams.entry(record.stream_id).or_default();
+            if stream
+                .highwater
+                .is_none_or(|highwater| record.sequence > highwater)
+            {
+                return Err(Error::corruption(
+                    &segment.path,
+                    record.descriptor_offset,
+                    "record exceeds recovered stream high-water",
+                ));
+            }
+            if !segment.released[ordinal] {
+                let payload_offset = record.payload_offset(&segment.path)?;
+                let pub_stream = published_streams.entry(record.stream_id).or_default();
+                pub_stream.pending.insert(
+                    record.sequence,
+                    RecordPointer {
+                        segment_id: *segment_id,
+                        ordinal,
+                    },
+                );
+                pub_stream.pending_payload_bytes = pub_stream
+                    .pending_payload_bytes
+                    .checked_add(record.payload_len)
+                    .ok_or_else(|| {
+                        Error::corruption(
+                            &segment.path,
+                            payload_offset,
+                            "pending payload byte count overflow",
+                        )
+                    })?;
+            }
+        }
+        published_segments.insert(
+            *segment_id,
+            ReadableSegment {
+                path: segment.path.clone(),
+                file: segment.file.clone(),
+                records,
+            },
+        );
+    }
+
+    for (stream_id, persisted) in durable_stream_highwaters {
+        let stream = streams.entry(*stream_id).or_default();
+        if stream.highwater.is_none_or(|current| current < *persisted) {
+            return Err(Error::corruption(
+                manifest_path,
+                0,
+                "manifest high-water exceeds recovered sequence evidence",
+            ));
+        }
+        if stream
+            .persisted_highwater
+            .is_none_or(|current| current < *persisted)
+        {
+            stream.persisted_highwater = Some(*persisted);
+        }
+    }
+
+    let mut known_streams = Vec::new();
+    for (&stream_id, stream) in streams.iter() {
+        if let Some(highwater) = stream.highwater {
+            known_streams.push(stream_id);
+            published_streams.entry(stream_id).or_default().highwater = Some(highwater);
+        }
+    }
+    Ok((published_segments, published_streams, known_streams))
+}
+
+fn advance_recovered_sequence_map(
+    streams: &mut BTreeMap<StreamId, StreamState>,
+    stream_id: StreamId,
+    sequence: u64,
+    path: &Path,
+    offset: u64,
+) -> Result<()> {
+    let stream = streams.entry(stream_id).or_default();
+    let expected = match stream.highwater {
+        Some(value) => value.checked_add(1).ok_or_else(|| {
+            Error::corruption(path, offset, "record follows exhausted stream high-water")
+        })?,
+        None => 0,
+    };
+    if sequence != expected {
+        return Err(Error::corruption(
+            path,
+            offset,
+            format!("stream sequence {sequence}, expected {expected}"),
+        ));
+    }
+    stream.highwater = Some(sequence);
+    Ok(())
+}
+
+pub(crate) struct ReadonlySegmentMeta {
+    pub(crate) created_at_unix_millis: u64,
+    pub(crate) file_bytes: u64,
+    pub(crate) raw_file_bytes: u64,
+    pub(crate) epochs: u64,
+    pub(crate) sealed: bool,
+    pub(crate) released: Vec<bool>,
+}
+
+pub(crate) struct ReadonlyRoot {
+    _lock: files::SharedRootLock,
+    pub(crate) root_id: RootId,
+    pub(crate) segments_directory: PathBuf,
+    pub(crate) segment_meta: BTreeMap<u64, ReadonlySegmentMeta>,
+    pub(crate) active_segment: Option<u64>,
+    pub(crate) next_segment_id: u64,
+    pub(crate) published: PublishedState,
+    pub(crate) actual_file_bytes: u64,
+    pub(crate) raw_disk_bytes: u64,
+    pub(crate) checkpoint_bytes: u64,
+    pub(crate) manifest_log_bytes: u64,
+    pub(crate) manifest_frames: u64,
+    pub(crate) repaired_manifest_tail_bytes: u64,
+    pub(crate) repaired_active_tail_bytes: u64,
+    pub(crate) unpublished_segment_seals: u64,
+    pub(crate) unlinked_removed_segments: u64,
+    pub(crate) temporary_files: u64,
+    pub(crate) incomplete_empty_root_control: bool,
+}
+
+impl ReadonlyRoot {
+    pub(crate) fn open(root: &Path) -> Result<Self> {
+        if !root.exists() {
+            return Err(Error::io(
+                "open storage root",
+                root,
+                DurabilityOutcome::NotApplicable,
+                std::io::Error::new(std::io::ErrorKind::NotFound, "storage root does not exist"),
+            ));
+        }
+        if !root.is_dir() {
+            return Err(Error::invalid_config(format!(
+                "root path is not a directory: {}",
+                root.display()
+            )));
+        }
+        let lock = files::acquire_shared_lock_if_present(root)?;
+        let root_path = root.join(ROOT_FILE);
+        let segments_directory = root.join(files::SEGMENTS_DIRECTORY);
+        if !root_path.exists() {
+            if segments_directory.exists()
+                && fs::read_dir(&segments_directory)
+                    .map_err(|error| {
+                        Error::io(
+                            "enumerate partial segment directory",
+                            &segments_directory,
+                            DurabilityOutcome::NotApplicable,
+                            error,
+                        )
+                    })?
+                    .next()
+                    .is_some()
+            {
+                return Err(Error::corruption(
+                    root,
+                    0,
+                    "ROOT is missing while canonical segment state exists",
+                ));
+            }
+            if root.join(CHECKPOINT_FILE).exists() || root.join(MANIFEST_LOG_FILE).exists() {
+                return Err(Error::corruption(
+                    root,
+                    0,
+                    "ROOT is missing while canonical manifest state exists",
+                ));
+            }
+            return Err(Error::io(
+                "open file",
+                &root_path,
+                DurabilityOutcome::NotApplicable,
+                std::io::Error::new(std::io::ErrorKind::NotFound, "ROOT file does not exist"),
+            ));
+        }
+
+        let root_bytes = read_complete_file(&root_path)?;
+        let superblock = RootSuperblock::decode(&root_bytes)
+            .map_err(|error| Error::corruption(&root_path, 0, error.to_string()))?;
+
+        let (root_temporaries, root_temporary_bytes) = count_root_temporaries(root)?;
+        let segments_nonempty = if segments_directory.exists() {
+            if !segments_directory.is_dir() {
+                return Err(Error::corruption(
+                    &segments_directory,
+                    0,
+                    "canonical segments path is not a directory",
+                ));
+            }
+            fs::read_dir(&segments_directory)
+                .map_err(|error| {
+                    Error::io(
+                        "enumerate segment directory",
+                        &segments_directory,
+                        DurabilityOutcome::NotApplicable,
+                        error,
+                    )
+                })?
+                .next()
+                .is_some()
+        } else {
+            false
+        };
+
+        let mut control = manifest::recover_readonly(root, superblock.root_id, segments_nonempty)?;
+        let (
+            disk_segments,
+            unlinked_removed_segments,
+            unlinked_removed_bytes,
+            segment_temporaries,
+            segment_temporary_bytes,
+        ) = enumerate_segments_readonly(&segments_directory, superblock.root_id, &control)?;
+
+        let mut segments = BTreeMap::new();
+        let mut raw_segment_lengths = BTreeMap::new();
+        let mut scanned_records = BTreeMap::new();
+        let mut missing_seals = Vec::new();
+        let mut active_candidates = Vec::new();
+
+        for (segment_id, (path, raw_len)) in disk_segments {
+            let expected = control.live_segments.get(&segment_id);
+            let allow_active_tail_repair = expected
+                .is_none_or(|segment| matches!(segment.lifecycle, SegmentLifecycle::Active));
+            let checkpoint_record_count =
+                expected.and_then(|segment| segment.checkpoint_record_count);
+            let (segment, records) = Segment::scan_readonly(
+                path,
+                superblock.root_id,
+                segment_id,
+                allow_active_tail_repair,
+                checkpoint_record_count,
+            )?;
+            match (expected, segment.footer) {
+                (Some(expected), Some(footer)) => match expected.lifecycle {
+                    SegmentLifecycle::Sealed(authoritative) if authoritative == footer => {}
+                    SegmentLifecycle::Sealed(_) => {
+                        return Err(Error::corruption(
+                            &segment.path,
+                            segment.file_len - SEGMENT_FOOTER_LEN,
+                            "segment footer contradicts manifest state",
+                        ));
+                    }
+                    SegmentLifecycle::Active => missing_seals.push(footer),
+                },
+                (Some(expected), None) => match expected.lifecycle {
+                    SegmentLifecycle::Active => active_candidates.push(segment_id),
+                    SegmentLifecycle::Sealed(_) => {
+                        return Err(Error::corruption(
+                            &segment.path,
+                            segment.file_len,
+                            "manifest-sealed segment has no complete footer",
+                        ));
+                    }
+                },
+                (None, Some(footer)) => missing_seals.push(footer),
+                (None, None) => active_candidates.push(segment_id),
+            }
+            raw_segment_lengths.insert(segment_id, raw_len);
+            segments.insert(segment_id, segment);
+            scanned_records.insert(segment_id, records);
+        }
+
+        for segment_id in control.live_segments.keys() {
+            if !segments.contains_key(segment_id) {
+                return Err(Error::corruption(
+                    segment_path(&segments_directory, *segment_id),
+                    0,
+                    "manifest-live segment is missing",
+                ));
+            }
+        }
+        if active_candidates.len() > 1 {
+            return Err(Error::corruption(
+                &segments_directory,
+                0,
+                "more than one physical segment is active",
+            ));
+        }
+        let active_segment = active_candidates.first().copied();
+        if active_segment.is_some()
+            && segments.last_key_value().map(|(segment_id, _)| *segment_id) != active_segment
+        {
+            return Err(Error::corruption(
+                &segments_directory,
+                0,
+                "active segment is not the greatest extant segment",
+            ));
+        }
+
+        missing_seals.sort_by_key(|footer| footer.segment_id);
+        for footer in &missing_seals {
+            control.live_segments.insert(
+                footer.segment_id,
+                manifest::ControlSegment {
+                    lifecycle: SegmentLifecycle::Sealed(*footer),
+                    checkpoint_record_count: None,
+                    checkpoint_releases: None,
+                },
+            );
+        }
+
+        let manifest_path = root.join(MANIFEST_LOG_FILE);
+        let mut streams = BTreeMap::new();
+        let (published_segments, published_streams, known_streams) = rebuild_recovered_indexes(
+            &mut segments,
+            &mut streams,
+            scanned_records,
+            &manifest_path,
+            &control.checkpoint_stream_highwaters,
+            &control.stream_highwaters,
+            &control.live_segments,
+            &control.removed_segments,
+            &control.releases,
+        )?;
+        for segment in segments.values_mut() {
+            segment.refresh_unreleased_records()?;
+        }
+        let next_segment_id = derive_next_segment_id(
+            control.checkpoint_next_segment_id,
+            segments.keys().copied(),
+            control.removed_segments.keys().copied(),
+        )?;
+
+        let unpublished_segment_seals = u64::try_from(missing_seals.len()).unwrap_or(u64::MAX);
+        let unpublished_seal_bytes = unpublished_segment_seals
+            .checked_mul(80)
+            .ok_or_else(|| Error::corruption(&manifest_path, 0, "manifest byte overflow"))?;
+        let manifest_log_bytes = control
+            .effective_log_len
+            .checked_add(unpublished_seal_bytes)
+            .ok_or_else(|| Error::corruption(&manifest_path, 0, "manifest byte overflow"))?;
+        let mut actual_file_bytes = ROOT_SUPERBLOCK_LEN
+            .checked_add(control.effective_checkpoint_len)
+            .and_then(|bytes| bytes.checked_add(manifest_log_bytes))
+            .ok_or_else(|| Error::corruption(root, 0, "root byte accounting overflow"))?;
+        let mut raw_disk_bytes = ROOT_SUPERBLOCK_LEN
+            .checked_add(control.raw_checkpoint_len)
+            .and_then(|bytes| bytes.checked_add(control.raw_log_len))
+            .and_then(|bytes| bytes.checked_add(root_temporary_bytes))
+            .and_then(|bytes| bytes.checked_add(segment_temporary_bytes))
+            .and_then(|bytes| bytes.checked_add(unlinked_removed_bytes))
+            .ok_or_else(|| Error::corruption(root, 0, "raw disk byte accounting overflow"))?;
+
+        let mut repaired_active_tail_bytes = 0_u64;
+        let mut segment_meta = BTreeMap::new();
+        for (segment_id, segment) in segments {
+            actual_file_bytes =
+                actual_file_bytes
+                    .checked_add(segment.file_len)
+                    .ok_or_else(|| {
+                        Error::corruption(&segment.path, 0, "root byte accounting overflow")
+                    })?;
+            let raw_file_bytes = raw_segment_lengths[&segment_id];
+            raw_disk_bytes = raw_disk_bytes.checked_add(raw_file_bytes).ok_or_else(|| {
+                Error::corruption(&segment.path, 0, "raw disk byte accounting overflow")
+            })?;
+            repaired_active_tail_bytes =
+                repaired_active_tail_bytes.saturating_add(segment.repaired_tail_bytes);
+            segment_meta.insert(
+                segment_id,
+                ReadonlySegmentMeta {
+                    created_at_unix_millis: segment.header.created_at_unix_millis,
+                    file_bytes: segment.file_len,
+                    raw_file_bytes,
+                    epochs: u64::try_from(segment.epochs.len()).unwrap_or(u64::MAX),
+                    sealed: segment.footer.is_some(),
+                    released: segment.released,
+                },
+            );
+        }
+
+        let published = PublishedState {
+            known_streams,
+            segments: published_segments,
+            streams: published_streams,
+            ..PublishedState::default()
+        };
+
+        Ok(Self {
+            _lock: lock,
+            root_id: superblock.root_id,
+            segments_directory,
+            segment_meta,
+            active_segment,
+            next_segment_id,
+            published,
+            actual_file_bytes,
+            raw_disk_bytes,
+            checkpoint_bytes: control.effective_checkpoint_len,
+            manifest_log_bytes,
+            manifest_frames: control
+                .frames_scanned
+                .saturating_add(unpublished_segment_seals),
+            repaired_manifest_tail_bytes: control.repaired_tail_bytes,
+            repaired_active_tail_bytes,
+            unpublished_segment_seals,
+            unlinked_removed_segments,
+            temporary_files: root_temporaries.saturating_add(segment_temporaries),
+            incomplete_empty_root_control: control.incomplete_empty_root_control,
+        })
+    }
+}
+
+fn count_root_temporaries(root: &Path) -> Result<(u64, u64)> {
+    let mut count = 0_u64;
+    let mut bytes = 0_u64;
+    for name in [
+        ROOT_TEMP_FILE,
+        files::CHECKPOINT_TEMP_FILE,
+        files::MANIFEST_LOG_TEMP_FILE,
+    ] {
+        let path = root.join(name);
+        if path.exists() {
+            count = count.saturating_add(1);
+            bytes = bytes.saturating_add(file_len(&path)?);
+        }
+    }
+    Ok((count, bytes))
+}
+
+#[allow(clippy::type_complexity)]
+fn enumerate_segments_readonly(
+    directory: &Path,
+    root_id: RootId,
+    control: &ReadonlyControlRecovery,
+) -> Result<(BTreeMap<u64, (PathBuf, u64)>, u64, u64, u64, u64)> {
+    let mut segments = BTreeMap::new();
+    let mut unlinked_deletions = 0_u64;
+    let mut unlinked_bytes = 0_u64;
+    let mut temporary_count = 0_u64;
+    let mut temporary_bytes = 0_u64;
+    if directory.exists() {
+        for entry in fs::read_dir(directory).map_err(|error| {
+            Error::io(
+                "enumerate segment directory",
+                directory,
+                DurabilityOutcome::NotApplicable,
+                error,
+            )
+        })? {
+            let entry = entry.map_err(|error| {
+                Error::io(
+                    "read segment directory entry",
+                    directory,
+                    DurabilityOutcome::NotApplicable,
+                    error,
+                )
+            })?;
+            let name = entry.file_name();
+            let path = entry.path();
+            if parse_segment_temporary_name(&name).is_some() {
+                temporary_count = temporary_count.saturating_add(1);
+                temporary_bytes = temporary_bytes.saturating_add(file_len(&path)?);
+                continue;
+            }
+            let Some(segment_id) = parse_segment_name(&name) else {
+                return Err(Error::corruption(
+                    &path,
+                    0,
+                    "unknown entry in canonical segment directory",
+                ));
+            };
+            let length = file_len(&path)?;
+            if control.removed_segments.contains_key(&segment_id) {
+                validate_removed_segment_header(&path, root_id, segment_id)?;
+                unlinked_deletions = unlinked_deletions.saturating_add(1);
+                unlinked_bytes = unlinked_bytes.saturating_add(length);
+                continue;
+            }
+            if segments
+                .insert(segment_id, (path.clone(), length))
+                .is_some()
+            {
+                return Err(Error::corruption(
+                    &path,
+                    0,
+                    "duplicate canonical segment ID",
+                ));
+            }
+        }
+    }
+
+    for segment_id in segments.keys() {
+        if !control.live_segments.contains_key(segment_id)
+            && *segment_id < control.checkpoint_next_segment_id
+        {
+            return Err(Error::corruption(
+                &segments[segment_id].0,
+                0,
+                "unexplained canonical segment ID",
+            ));
+        }
+    }
+    let suffix_ids = control
+        .live_segments
+        .iter()
+        .filter_map(|(segment_id, segment)| {
+            (segment.checkpoint_record_count.is_none()
+                && *segment_id >= control.checkpoint_next_segment_id)
+                .then_some(*segment_id)
+        })
+        .chain(
+            control
+                .removed_segments
+                .keys()
+                .copied()
+                .filter(|segment_id| *segment_id >= control.checkpoint_next_segment_id),
+        )
+        .chain(
+            segments
+                .keys()
+                .copied()
+                .filter(|segment_id| !control.live_segments.contains_key(segment_id)),
+        )
+        .collect::<BTreeSet<_>>();
+    let mut expected = Some(control.checkpoint_next_segment_id);
+    for segment_id in suffix_ids {
+        if expected != Some(segment_id) {
+            return Err(Error::corruption(
+                directory,
+                0,
+                format!(
+                    "post-checkpoint segment allocation has ID {segment_id}, expected {}",
+                    expected.map_or_else(|| "exhausted".to_string(), |id| id.to_string())
+                ),
+            ));
+        }
+        expected = segment_id.checked_add(1);
+    }
+    Ok((
+        segments,
+        unlinked_deletions,
+        unlinked_bytes,
+        temporary_count,
+        temporary_bytes,
+    ))
 }
 
 fn complete_empty_control_initialization(

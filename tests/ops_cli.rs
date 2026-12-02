@@ -1,0 +1,550 @@
+use bytes::Bytes;
+use camus::ops::{self, CompactMode, PurgeTarget, RepairOptions, SegmentState, VerifyLevel};
+use camus::{Capacity, Config, Error, ErrorKind, Log, ReadLimits, Record, StreamId};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_camusctl")
+}
+
+fn set_tree_readonly(path: &Path, readonly: bool) {
+    if path.is_dir() {
+        if !readonly {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for entry in fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            set_tree_readonly(&entry.path(), readonly);
+        }
+        if readonly {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+    } else {
+        let mode = if readonly { 0o444 } else { 0o644 };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn inspect_verify_and_dump_work_on_readonly_roots_and_reject_live_locks() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let cfg = Config::new(root, Capacity::Unbounded)
+        .with_max_epoch_bytes(768)
+        .with_segment_bytes(1024)
+        .with_max_release_records(64)
+        .with_max_commit_bytes(2048);
+
+    let fast_stream_id = StreamId::new(1);
+    let pinning_stream_id = StreamId::new(2);
+
+    let log = Log::open(cfg.clone()).await.unwrap();
+    let fast = log.stream(fast_stream_id);
+    let pinning = log.stream(pinning_stream_id);
+
+    let fast_first = fast
+        .append(
+            Record::new(Bytes::from(vec![b'f'; 300]))
+                .with_metadata(Bytes::from_static(b"key=fast-0")),
+        )
+        .await
+        .unwrap();
+    let pin_id = pinning
+        .append(
+            Record::new(Bytes::from(vec![b'p'; 300]))
+                .with_metadata(Bytes::from_static(b"key=pin-0")),
+        )
+        .await
+        .unwrap();
+    // Roll into segment 1 and release fast_first so segment 0 stays pinned solely by stream 2.
+    let fast_second = fast
+        .append(
+            Record::new(Bytes::from(vec![b'g'; 600]))
+                .with_metadata(Bytes::from_static(b"key=fast-1")),
+        )
+        .await
+        .unwrap();
+    fast.release(vec![fast_first]).await.unwrap();
+
+    // While `log` is open, all ops APIs and CLI subcommands must report RootInUse (exit code 3).
+    assert!(matches!(ops::inspect(root), Err(Error::RootInUse { .. })));
+    assert!(matches!(
+        ops::verify(root, VerifyLevel::Full),
+        Err(Error::RootInUse { .. })
+    ));
+    assert!(matches!(
+        ops::repair(root, RepairOptions::default()),
+        Err(Error::RootInUse { .. })
+    ));
+    let locked_cli = Command::new(bin())
+        .arg("inspect")
+        .arg(root)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(locked_cli.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&locked_cli.stderr).contains("\"error_kind\":\"root_in_use\""));
+
+    let expected_actual_bytes = log.stats().storage.actual_file_bytes;
+    log.shutdown().await.unwrap();
+
+    // Freeze the entire root directory tree as read-only (0555 dirs / 0444 files) to prove
+    // inspect, verify, and dump_stream perform zero writes or truncations.
+    set_tree_readonly(root, true);
+
+    let inspection = ops::inspect(root).unwrap();
+    assert_eq!(inspection.actual_file_bytes, expected_actual_bytes);
+    assert_eq!(inspection.raw_disk_bytes, expected_actual_bytes);
+    assert!(!inspection.pending_repairs.has_any());
+    assert_eq!(inspection.durable_streams, 2);
+    assert_eq!(inspection.pending_records, 2);
+    assert_eq!(inspection.segments.len(), 2);
+    assert_eq!(inspection.segments[0].state, SegmentState::Sealed);
+    assert_eq!(
+        inspection.segments[0].pinning_streams,
+        vec![pinning_stream_id]
+    );
+    assert_eq!(inspection.segments[1].state, SegmentState::Active);
+    assert_eq!(inspection.segments[1].pinning_streams, vec![fast_stream_id]);
+
+    let verify_report = ops::verify(root, VerifyLevel::Full).unwrap();
+    assert_eq!(verify_report.segments_verified, 2);
+    assert_eq!(verify_report.records_verified, 3);
+    assert_eq!(verify_report.payload_records_verified, 3);
+    assert_eq!(verify_report.payload_bytes_verified, 1_200);
+
+    let dumped = ops::dump_stream(root, pinning_stream_id, None, ReadLimits::new(8, 4096)).unwrap();
+    assert_eq!(dumped.len(), 1);
+    assert_eq!(dumped[0].id, pin_id);
+    assert_eq!(dumped[0].segment_id, 0);
+    assert_eq!(dumped[0].metadata, Bytes::from_static(b"key=pin-0"));
+
+    let dumped_after = ops::dump_stream(
+        root,
+        fast_stream_id,
+        Some(fast_first),
+        ReadLimits::new(8, 4096),
+    )
+    .unwrap();
+    assert_eq!(dumped_after.len(), 1);
+    assert_eq!(dumped_after[0].id, fast_second);
+
+    let cli_inspect = Command::new(bin())
+        .args(["inspect", "--json"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(cli_inspect.status.code(), Some(0));
+    let stdout = String::from_utf8(cli_inspect.stdout).unwrap();
+    assert!(stdout.contains("\"ok\":true"));
+    assert!(stdout.contains("\"pinning_streams\":[2]"));
+
+    let cli_dump = Command::new(bin())
+        .arg("dump")
+        .arg(root)
+        .args([
+            "--stream",
+            "1",
+            "--after",
+            &fast_first.to_string(),
+            "--include-bytes",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cli_dump.status.code(), Some(0));
+    assert!(String::from_utf8(cli_dump.stdout)
+        .unwrap()
+        .contains(&fast_second.to_string()));
+
+    set_tree_readonly(root, false);
+}
+
+#[tokio::test]
+async fn inspect_reports_crash_tails_without_mutating_then_repair_heals_and_reclaims() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let cfg = Config::new(root, Capacity::Unbounded)
+        .with_max_epoch_bytes(900)
+        .with_segment_bytes(1024)
+        .with_max_release_records(64)
+        .with_max_commit_bytes(2048);
+
+    let stream_id = StreamId::new(9);
+    {
+        let log = Log::open(cfg).await.unwrap();
+        let stream = log.stream(stream_id);
+        let first = stream
+            .append(Record::new(Bytes::from(vec![b'a'; 700])))
+            .await
+            .unwrap();
+        let _second = stream
+            .append(Record::new(Bytes::from(vec![b'b'; 400])))
+            .await
+            .unwrap();
+        // Release `first` so segment 0 is sealed and 100% released.
+        stream.release(vec![first]).await.unwrap();
+        log.shutdown().await.unwrap();
+    }
+
+    // Inject torn active segment tail, torn manifest tail, and two stale `.tmp` files.
+    let active_seg = root.join("segments/segment-00000000000000000001.log");
+    {
+        let mut f = OpenOptions::new().append(true).open(&active_seg).unwrap();
+        f.write_all(&[0xde, 0xad, 0xbe, 0xef]).unwrap();
+        f.sync_data().unwrap();
+    }
+    let manifest_log = root.join("MANIFEST.log");
+    {
+        let mut f = OpenOptions::new().append(true).open(&manifest_log).unwrap();
+        f.write_all(&[0xca, 0xfe, 0xba]).unwrap();
+        f.sync_data().unwrap();
+    }
+    fs::write(root.join("MANIFEST.chk.tmp"), b"stale-chk").unwrap();
+    fs::write(
+        root.join("segments/segment-00000000000000000002.log.tmp"),
+        b"stale-seg",
+    )
+    .unwrap();
+
+    let dirty_seg_len = fs::metadata(&active_seg).unwrap().len();
+    let dirty_manifest_len = fs::metadata(&manifest_log).unwrap().len();
+
+    let before = ops::inspect(root).unwrap();
+    assert!(before.pending_repairs.has_any());
+    assert_eq!(before.pending_repairs.repaired_active_tail_bytes, 4);
+    assert_eq!(before.pending_repairs.repaired_manifest_tail_bytes, 3);
+    assert_eq!(before.pending_repairs.temporary_files, 2);
+    assert!(before.raw_disk_bytes > before.actual_file_bytes);
+    // Confirm read-only inspect left every single dirty artifact untouched on disk.
+    assert_eq!(fs::metadata(&active_seg).unwrap().len(), dirty_seg_len);
+    assert_eq!(
+        fs::metadata(&manifest_log).unwrap().len(),
+        dirty_manifest_len
+    );
+    assert!(root.join("MANIFEST.chk.tmp").exists());
+
+    let repair_cli = Command::new(bin())
+        .arg("repair")
+        .arg(root)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(repair_cli.status.code(), Some(0));
+    let repair_stdout = String::from_utf8(repair_cli.stdout).unwrap();
+    assert!(repair_stdout.contains("\"repaired_active_tails\":1"));
+    assert!(repair_stdout.contains("\"repaired_manifest_tails\":1"));
+    assert!(repair_stdout.contains("\"removed_temporary_files\":2"));
+
+    let after = ops::inspect(root).unwrap();
+    assert!(!after.pending_repairs.has_any());
+    assert_eq!(after.raw_disk_bytes, after.actual_file_bytes);
+    assert_eq!(after.reclaimable_segments, 0);
+    assert_eq!(after.pending_records, 1);
+}
+
+#[tokio::test]
+async fn verify_levels_distinguish_released_bitrot_from_pending_and_purge_unpins_segments() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let cfg = Config::new(root, Capacity::Unbounded)
+        .with_max_epoch_bytes(400 * 1024)
+        .with_segment_bytes(512 * 1024)
+        .with_max_release_records(64)
+        .with_max_commit_bytes(400 * 1024);
+
+    let stream_ok = StreamId::new(10);
+    let stream_wedged = StreamId::new(20);
+    let released_marker = b"RELEASED-RECORD-MARKER-0123456789";
+    let poison_marker = b"POISON-PILL-RECORD-MARKER-ABCDEF";
+
+    {
+        let log = Log::open(cfg).await.unwrap();
+        let ok = log.stream(stream_ok);
+        let wedged = log.stream(stream_wedged);
+
+        let released_id = ok
+            .append(Record::new(Bytes::from_static(released_marker)))
+            .await
+            .unwrap();
+        // Multi-chunk record (> 256 KiB VERIFY_SCRATCH_BYTES) + poison pill on stream_wedged.
+        wedged
+            .append(Record::new(Bytes::from_static(poison_marker)))
+            .await
+            .unwrap();
+        wedged
+            .append(Record::new(Bytes::from(vec![0x5a; 320 * 1024])))
+            .await
+            .unwrap();
+        // Roll over into segment 1 with a healthy record on stream_ok.
+        ok.append(Record::new(Bytes::from(vec![0x33; 320 * 1024])))
+            .await
+            .unwrap();
+        ok.release(vec![released_id]).await.unwrap();
+        log.shutdown().await.unwrap();
+    }
+
+    // Corrupt 1 byte inside `released_marker` in segment 0.
+    let seg0 = root.join("segments/segment-00000000000000000000.log");
+    let raw = fs::read(&seg0).unwrap();
+    let rel_pos = raw
+        .windows(released_marker.len())
+        .position(|w| w == released_marker)
+        .unwrap();
+    {
+        let mut f = OpenOptions::new().write(true).open(&seg0).unwrap();
+        f.seek(SeekFrom::Start(rel_pos as u64)).unwrap();
+        f.write_all(&[0xff]).unwrap();
+        f.sync_data().unwrap();
+    }
+
+    // Structure and PendingPayloads pass (including streaming > 256 KiB chunks!), while Full catches bitrot!
+    ops::verify(root, VerifyLevel::Structure).unwrap();
+    let pending_verify = ops::verify(root, VerifyLevel::PendingPayloads).unwrap();
+    assert_eq!(pending_verify.payload_records_verified, 3);
+    assert_eq!(
+        ops::verify(root, VerifyLevel::Full).unwrap_err().kind(),
+        ErrorKind::Corruption
+    );
+
+    let cli_full = Command::new(bin())
+        .arg("verify")
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(cli_full.status.code(), Some(4));
+
+    let cli_pending = Command::new(bin())
+        .args(["verify", "--pending-only"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(cli_pending.status.code(), Some(0));
+
+    // Also corrupt `poison_marker` (head pending record of stream_wedged), verify `--pending-only`
+    // now catches it with exit code 4, then purge stream_wedged offline without reading payloads!
+    let poison_pos = raw
+        .windows(poison_marker.len())
+        .position(|w| w == poison_marker)
+        .unwrap();
+    {
+        let mut f = OpenOptions::new().write(true).open(&seg0).unwrap();
+        f.seek(SeekFrom::Start(poison_pos as u64)).unwrap();
+        f.write_all(&[0xee]).unwrap();
+        f.sync_data().unwrap();
+    }
+    assert_eq!(
+        ops::verify(root, VerifyLevel::PendingPayloads)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corruption
+    );
+
+    // Drop the 1 corrupt poison pill via CLI `--records 1`, then drop remaining via `--all` so seg 0 reclaims!
+    let purge_one = Command::new(bin())
+        .arg("purge")
+        .arg(root)
+        .args(["--stream", "20", "--records", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(purge_one.status.code(), Some(0));
+    ops::verify(root, VerifyLevel::PendingPayloads).unwrap();
+
+    let purge_rest = ops::purge_stream(root, stream_wedged, PurgeTarget::All).unwrap();
+    assert_eq!(purge_rest.purged.records, 1);
+    assert_eq!(purge_rest.reclaimed.segments, 1);
+    assert_eq!(purge_rest.remaining_pending_records, 0);
+    assert!(!seg0.exists());
+
+    // Now even Full verification and Force manifest compaction pass cleanly!
+    ops::verify(root, VerifyLevel::Full).unwrap();
+    let forced = ops::repair(
+        root,
+        RepairOptions::new().with_compact_manifest(CompactMode::Force),
+    )
+    .unwrap();
+    assert_eq!(forced.pending_records_after, 1);
+}
+
+#[test]
+fn mutating_ops_never_initialize_an_empty_or_missing_directory() {
+    let empty_dir = tempfile::tempdir().unwrap();
+    let missing_dir = empty_dir.path().join("does-not-exist");
+
+    for target in [empty_dir.path(), missing_dir.as_path()] {
+        let err = ops::repair(target, RepairOptions::default()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Io);
+        let err = ops::purge_stream(target, StreamId::new(1), PurgeTarget::All).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Io);
+    }
+    assert!(fs::read_dir(empty_dir.path()).unwrap().next().is_none());
+
+    // Also double-check RecordId hex round-trip and invalid usage exit code 2.
+    let bad_cli = Command::new(bin()).arg("unknown-cmd").output().unwrap();
+    assert_eq!(bad_cli.status.code(), Some(2));
+
+    let mut sample = [0_u8; 32];
+    for (i, b) in sample.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(7);
+    }
+    let id = camus::RecordId::from_bytes(sample);
+    let parsed = ops::parse_record_id(&id.to_string().to_uppercase()).unwrap();
+    assert_eq!(parsed, id);
+
+    // Unused import guard for Seek/Read completeness on segment checks:
+    let _ = SeekFrom::Start(0);
+    let mut _buf = [0_u8; 0];
+    let _ = (&[][..]).read(&mut _buf);
+}
+
+const SIGKILL_ROOT_ENV: &str = "CAMUS_SIGKILL_PIPELINE_ROOT";
+
+#[tokio::test]
+async fn sigkill_during_pipelined_cursor_reads_and_releases_recovers_without_loss() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let exe = std::env::current_exe().unwrap();
+
+    let mut child = Command::new(exe)
+        .args(["--exact", "sigkill_pipelined_child_helper", "--nocapture"])
+        .env(SIGKILL_ROOT_ENV, root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    loop {
+        ready_line.clear();
+        let n = reader.read_line(&mut ready_line).unwrap();
+        assert_ne!(n, 0, "child exited before reaching pipelined barrier");
+        if ready_line.starts_with("READY:") {
+            break;
+        }
+    }
+    let parts = ready_line
+        .trim()
+        .strip_prefix("READY:")
+        .unwrap()
+        .split(';')
+        .collect::<Vec<_>>();
+    let released_ids = parts[0]
+        .split(',')
+        .map(|s| ops::parse_record_id(s).unwrap())
+        .collect::<Vec<_>>();
+    let baseline_unacked_ids = parts[1]
+        .split(',')
+        .map(|s| ops::parse_record_id(s).unwrap())
+        .collect::<Vec<_>>();
+
+    // Deliver hard SIGKILL while child's reactor and background writer are still active.
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    assert!(!status.success());
+
+    // Read-only verify must succeed immediately after SIGKILL (kernel released flock).
+    ops::verify(root, VerifyLevel::Full).unwrap();
+
+    // Reopen and resume statelessly via `try_read` -> `try_read_after`.
+    let reopened = Log::open(sigkill_test_config(root)).await.unwrap();
+    let stream = reopened.stream(StreamId::new(77));
+    let mut recovered_ids = Vec::new();
+    let mut cursor = None;
+    while let Some(batch) = stream
+        .try_read_after(cursor, ReadLimits::new(2, 4096))
+        .await
+        .unwrap()
+    {
+        cursor = batch.last().map(|record| record.id);
+        recovered_ids.extend(batch.into_iter().map(|record| record.id));
+    }
+
+    for released in &released_ids {
+        assert!(
+            !recovered_ids.contains(released),
+            "out-of-order released record reappeared after SIGKILL"
+        );
+    }
+    assert_eq!(
+        &recovered_ids[..baseline_unacked_ids.len()],
+        baseline_unacked_ids.as_slice()
+    );
+    stream.release(recovered_ids).await.unwrap();
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn sigkill_pipelined_child_helper() {
+    let Some(root_os) = std::env::var_os(SIGKILL_ROOT_ENV) else {
+        return;
+    };
+    let root = Path::new(&root_os);
+    let log = Log::open(sigkill_test_config(root)).await.unwrap();
+    let stream = log.stream(StreamId::new(77));
+
+    let mut ids = Vec::new();
+    for idx in 0_u8..6 {
+        ids.push(
+            stream
+                .append(
+                    Record::new(Bytes::from(vec![b'A' + idx; 220]))
+                        .with_metadata(Bytes::from(format!("batch-{idx}"))),
+                )
+                .await
+                .unwrap(),
+        );
+    }
+
+    // Pipeline two batches via `read_after` and release ONLY batch 2 out-of-order (`ids[2..4]`).
+    let first_batch = stream
+        .read_after(None, ReadLimits::new(2, 4096))
+        .await
+        .unwrap();
+    let second_batch = stream
+        .read_after(Some(first_batch[1].id), ReadLimits::new(2, 4096))
+        .await
+        .unwrap();
+    let released = vec![second_batch[0].id, second_batch[1].id];
+    stream.release(released.clone()).await.unwrap();
+
+    let unacked = [ids[0], ids[1], ids[4], ids[5]];
+    println!(
+        "READY:{};{}",
+        released
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+        unacked
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    std::io::stdout().flush().unwrap();
+
+    // Keep writing continuously until parent sends SIGKILL.
+    let mut extra = 0_u64;
+    loop {
+        let _ = stream
+            .append(Record::new(Bytes::from(format!("inflight-{extra}"))))
+            .await;
+        extra += 1;
+    }
+}
+
+fn sigkill_test_config(root: &Path) -> Config {
+    Config::new(root, Capacity::Unbounded)
+        .with_max_epoch_bytes(768)
+        .with_segment_bytes(1024)
+        .with_max_release_records(64)
+        .with_max_commit_bytes(2048)
+}

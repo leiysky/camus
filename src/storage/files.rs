@@ -16,6 +16,16 @@ pub(super) const SEGMENTS_DIRECTORY: &str = "segments";
 
 pub(super) struct RootLock(File);
 
+pub(super) struct SharedRootLock(Option<File>);
+
+impl Drop for SharedRootLock {
+    fn drop(&mut self) {
+        if let Some(file) = &self.0 {
+            let _ = file.unlock();
+        }
+    }
+}
+
 pub(super) fn write_all_vectored<W: Write>(
     writer: &mut W,
     path: &Path,
@@ -115,6 +125,34 @@ pub(super) fn acquire_lock(root: &Path) -> Result<RootLock> {
         })?;
     match file.try_lock() {
         Ok(()) => Ok(RootLock(file)),
+        Err(TryLockError::WouldBlock) => Err(Error::RootInUse {
+            path: root.to_path_buf(),
+        }),
+        Err(TryLockError::Error(error)) => Err(Error::io(
+            "lock storage root",
+            &path,
+            DurabilityOutcome::NotApplicable,
+            error,
+        )),
+    }
+}
+
+pub(super) fn acquire_shared_lock_if_present(root: &Path) -> Result<SharedRootLock> {
+    let path = root.join(LOCK_FILE);
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SharedRootLock(None)),
+        Err(error) => {
+            return Err(Error::io(
+                "open root lock",
+                &path,
+                DurabilityOutcome::NotApplicable,
+                error,
+            ));
+        }
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(SharedRootLock(Some(file))),
         Err(TryLockError::WouldBlock) => Err(Error::RootInUse {
             path: root.to_path_buf(),
         }),

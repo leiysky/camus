@@ -72,6 +72,7 @@
 //! | Observe current state | [`Log::stats`], [`Log::health`], [`Log::watch_health`] |
 //! | Await one maintenance pass | [`Log::reclaim`] |
 //! | Drain and close the root | [`Log::shutdown`] |
+//! | Offline / read-only ops | [`ops::inspect`], [`ops::verify`], [`ops::repair`], [`ops::dump_stream`], [`ops::purge_stream`] |
 //!
 //! ## Core semantics
 //!
@@ -140,6 +141,7 @@ mod config;
 mod error;
 mod format;
 mod model;
+pub mod ops;
 mod runtime;
 mod storage;
 #[cfg(test)]

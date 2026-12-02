@@ -179,6 +179,37 @@ Restore into a new empty directory, validate permissions and capacity, open it
 with a compatible binary, and verify pending application work before switching
 traffic.
 
+## Offline tooling (`camus::ops` and `camusctl`)
+
+Camus ships an application-neutral operational module (`camus::ops`) and a
+zero-extra-dependency CLI binary (`camusctl`) for inspecting, scrubbing,
+repairing, and draining offline or snapshotted roots:
+
+- **Read-only diagnosis (`camusctl inspect <root> [--json]` / `ops::inspect`)**:
+  reports root and manifest sizes, per-segment states (`active`, `sealed`,
+  `reclaimable`), exact `pinning_streams` retaining each segment, per-stream
+  pending ranges and segment spans, and any non-destructive `pending_repairs`
+  observed on a crashed copy without modifying a single byte on disk.
+- **Checksum scrub (`camusctl verify <root>` / `ops::verify`)**: validates
+  control files, segment/epoch digests, and streams record metadata and payload
+  bodies in bounded chunks against their xxHash3-64 checksums (`--full` scrubs
+  all committed records including released regions; `--pending-only` checks
+  unreleased records; `--metadata-only` checks structure and descriptors).
+- **Offline recovery and compaction (`camusctl repair <root>` / `ops::repair`)**:
+  acquires the exclusive root lock, finishes documented crash repairs, reclaims
+  eligible segments, and compacts `MANIFEST.log` into `MANIFEST.chk` without
+  inflating tight bounded control budgets (`--force-compact` forces checkpoint
+  rewriting).
+- **Forensic dump and backlog purge (`camusctl dump` / `camusctl purge`,
+  `ops::dump_stream` / `ops::purge_stream`)**: exports verified pending records
+  for inspection or durably drops oldest pending records (`--records <n>`,
+  `--bytes <n>`, or `--all`) without reading payloads from disk, immediately
+  reclaiming newly unpinned segments.
+
+`camusctl` uses stable exit codes for automation: `0` on success, `1` on I/O or
+operational errors, `2` on invalid CLI arguments, `3` when an active writer
+holds `camus.lock` (`RootInUse`), and `4` when `Corruption` is detected.
+
 ## Upgrade policy
 
 Starting with `1.0.0-rc.1`, format v1 is a published compatibility boundary.

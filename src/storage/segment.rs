@@ -4,8 +4,8 @@ use super::files::{
 use crate::error::{DurabilityOutcome, Error, Result};
 use crate::format::{
     checksum, epoch_digest, segment_digest, EpochCommit, EpochHeader, RecordDescriptor,
-    SegmentFooter, SegmentHeader, EPOCH_COMMIT_LEN, EPOCH_HEADER_LEN, RECORD_DESCRIPTOR_LEN,
-    SEGMENT_FOOTER_LEN, SEGMENT_FOOTER_MAGIC, SEGMENT_HEADER_LEN,
+    SegmentFooter, SegmentHeader, EPOCH_COMMIT_LEN, EPOCH_HEADER_LEN, FORMAT_SEED,
+    RECORD_DESCRIPTOR_LEN, SEGMENT_FOOTER_LEN, SEGMENT_FOOTER_MAGIC, SEGMENT_HEADER_LEN,
 };
 use crate::model::{PendingRecord, Record, RecordId, RootId, StreamId};
 use bytes::Bytes;
@@ -16,6 +16,7 @@ use std::io;
 use std::io::{IoSlice, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use xxhash_rust::xxh3::Xxh3;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StoredRecord {
@@ -74,6 +75,7 @@ pub(super) struct Segment {
     pub(super) epochs: Vec<EpochBoundary>,
     pub(super) footer: Option<SegmentFooter>,
     pub(super) repaired_tail: bool,
+    pub(super) repaired_tail_bytes: u64,
 }
 
 pub(super) struct PreparedEpoch {
@@ -175,7 +177,7 @@ impl Segment {
         allow_active_tail_repair: bool,
         checkpoint_record_count: Option<u64>,
     ) -> Result<(Self, Vec<StoredRecord>)> {
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(&path)
@@ -187,6 +189,52 @@ impl Segment {
                     error,
                 )
             })?;
+        Self::scan_inner(
+            file,
+            path,
+            expected_root,
+            expected_segment_id,
+            allow_active_tail_repair,
+            checkpoint_record_count,
+            true,
+        )
+    }
+
+    pub(super) fn scan_readonly(
+        path: PathBuf,
+        expected_root: RootId,
+        expected_segment_id: u64,
+        allow_active_tail_repair: bool,
+        checkpoint_record_count: Option<u64>,
+    ) -> Result<(Self, Vec<StoredRecord>)> {
+        let file = File::open(&path).map_err(|error| {
+            Error::io(
+                "open data segment",
+                &path,
+                DurabilityOutcome::NotApplicable,
+                error,
+            )
+        })?;
+        Self::scan_inner(
+            file,
+            path,
+            expected_root,
+            expected_segment_id,
+            allow_active_tail_repair,
+            checkpoint_record_count,
+            false,
+        )
+    }
+
+    fn scan_inner(
+        mut file: File,
+        path: PathBuf,
+        expected_root: RootId,
+        expected_segment_id: u64,
+        allow_active_tail_repair: bool,
+        checkpoint_record_count: Option<u64>,
+        repair_on_disk: bool,
+    ) -> Result<(Self, Vec<StoredRecord>)> {
         let mut file_len = file
             .metadata()
             .map_err(|error| {
@@ -228,6 +276,7 @@ impl Segment {
         let mut epochs = Vec::new();
         let mut footer = None;
         let mut repaired_tail = false;
+        let mut repaired_tail_bytes = 0_u64;
         let mut offset = SEGMENT_HEADER_LEN;
         while offset < file_len {
             let remaining = file_len - offset;
@@ -240,7 +289,10 @@ impl Segment {
                         "incomplete segment tail is not repairable",
                     ));
                 }
-                repair_tail(&mut file, &path, offset)?;
+                if repair_on_disk {
+                    repair_tail(&mut file, &path, offset)?;
+                }
+                repaired_tail_bytes = remaining;
                 file_len = offset;
                 repaired_tail = true;
                 break;
@@ -293,7 +345,10 @@ impl Segment {
                             "incomplete first or sealed epoch is not repairable",
                         ));
                     }
-                    repair_tail(&mut file, &path, offset)?;
+                    if repair_on_disk {
+                        repair_tail(&mut file, &path, offset)?;
+                    }
+                    repaired_tail_bytes = remaining;
                     file_len = offset;
                     repaired_tail = true;
                     break;
@@ -366,14 +421,16 @@ impl Segment {
             }
         }
 
-        file.seek(SeekFrom::End(0)).map_err(|error| {
-            Error::io(
-                "seek data segment",
-                &path,
-                DurabilityOutcome::NotApplicable,
-                error,
-            )
-        })?;
+        if repair_on_disk {
+            file.seek(SeekFrom::End(0)).map_err(|error| {
+                Error::io(
+                    "seek data segment",
+                    &path,
+                    DurabilityOutcome::NotApplicable,
+                    error,
+                )
+            })?;
+        }
         let unreleased_records = u64::try_from(records.len())
             .map_err(|_| Error::corruption(&path, 0, "segment record count does not fit u64"))?;
         let released = vec![false; records.len()];
@@ -391,6 +448,7 @@ impl Segment {
                 epochs,
                 footer,
                 repaired_tail,
+                repaired_tail_bytes,
             },
             records,
         ))
@@ -537,6 +595,7 @@ impl Segment {
                 epochs: boundaries,
                 footer: None,
                 repaired_tail: false,
+                repaired_tail_bytes: 0,
             },
             records,
             ids,
@@ -840,6 +899,71 @@ pub(crate) fn read_records_from_file(
         first = end;
     }
     Ok(output)
+}
+
+pub(crate) fn verify_record_checksums_streaming(
+    file: &File,
+    path: &Path,
+    record: &StoredRecord,
+    scratch: &mut [u8],
+) -> Result<()> {
+    let metadata_offset = record.metadata_offset(path)?;
+    let payload_offset = record.payload_offset(path)?;
+    let mut descriptor_bytes = [0_u8; RECORD_DESCRIPTOR_LEN as usize];
+    read_exact_at(file, path, &mut descriptor_bytes, record.descriptor_offset)?;
+    let descriptor = RecordDescriptor::decode(&descriptor_bytes)
+        .map_err(|error| Error::corruption(path, record.descriptor_offset, error.to_string()))?;
+    if descriptor.metadata_len != record.metadata_len
+        || descriptor.payload_len != record.payload_len
+        || descriptor.metadata_checksum != record.metadata_checksum
+        || descriptor.payload_checksum != record.payload_checksum
+    {
+        return Err(Error::corruption(
+            path,
+            record.descriptor_offset,
+            "record descriptor changed after recovery",
+        ));
+    }
+    let actual_metadata =
+        stream_checksum(file, path, metadata_offset, record.metadata_len, scratch)?;
+    if actual_metadata != record.metadata_checksum {
+        return Err(Error::corruption(
+            path,
+            metadata_offset,
+            "record metadata checksum mismatch",
+        ));
+    }
+    let actual_payload = stream_checksum(file, path, payload_offset, record.payload_len, scratch)?;
+    if actual_payload != record.payload_checksum {
+        return Err(Error::corruption(
+            path,
+            payload_offset,
+            "record payload checksum mismatch",
+        ));
+    }
+    Ok(())
+}
+
+fn stream_checksum(
+    file: &File,
+    path: &Path,
+    mut offset: u64,
+    mut remaining: u64,
+    scratch: &mut [u8],
+) -> Result<u64> {
+    debug_assert!(!scratch.is_empty());
+    let mut hasher = Xxh3::with_seed(FORMAT_SEED);
+    while remaining > 0 {
+        let chunk_len = usize::try_from(remaining.min(scratch.len() as u64))
+            .expect("bounded by scratch slice length");
+        read_exact_at(file, path, &mut scratch[..chunk_len], offset)?;
+        hasher.update(&scratch[..chunk_len]);
+        offset = offset
+            .checked_add(chunk_len as u64)
+            .ok_or_else(|| Error::corruption(path, offset, "checksum stream offset overflow"))?;
+        remaining -= chunk_len as u64;
+    }
+    Ok(hasher.digest())
 }
 
 fn tail_repair_allowed(

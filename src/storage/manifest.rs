@@ -33,6 +33,32 @@ pub(super) struct ControlRecovery {
     pub(super) manifest: Manifest,
 }
 
+pub(super) struct ReadonlyControlRecovery {
+    pub(super) frames_scanned: u64,
+    pub(super) repaired_tail_bytes: u64,
+    pub(super) effective_checkpoint_len: u64,
+    pub(super) effective_log_len: u64,
+    pub(super) raw_checkpoint_len: u64,
+    pub(super) raw_log_len: u64,
+    pub(super) incomplete_empty_root_control: bool,
+    pub(super) checkpoint_next_segment_id: u64,
+    pub(super) checkpoint_stream_highwaters: BTreeMap<StreamId, u64>,
+    pub(super) stream_highwaters: BTreeMap<StreamId, u64>,
+    pub(super) live_segments: BTreeMap<u64, ControlSegment>,
+    pub(super) removed_segments: BTreeMap<u64, SegmentRemovedBody>,
+    pub(super) releases: Vec<ReleaseBody>,
+}
+
+struct ScannedManifestLog {
+    frames_scanned: u64,
+    valid_len: u64,
+    last_seq: u64,
+    live_segments: BTreeMap<u64, ControlSegment>,
+    removed_segments: BTreeMap<u64, SegmentRemovedBody>,
+    releases: Vec<ReleaseBody>,
+    stream_highwaters: BTreeMap<StreamId, u64>,
+}
+
 pub(super) struct Manifest {
     root: PathBuf,
     path: PathBuf,
@@ -92,6 +118,247 @@ pub(super) fn recover(root: &Path, root_id: RootId) -> Result<ControlRecovery> {
             "checkpoint root ID does not match ROOT",
         ));
     }
+    let checkpoint_stream_highwaters = checkpoint.stream_highwaters.clone();
+    let checkpoint_next_segment_id = checkpoint.next_segment_id;
+
+    let log_path = root.join(MANIFEST_LOG_FILE);
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&log_path)
+        .map_err(|error| {
+            Error::io(
+                "open manifest log",
+                &log_path,
+                DurabilityOutcome::NotApplicable,
+                error,
+            )
+        })?;
+    let file_len = file
+        .metadata()
+        .map_err(|error| {
+            Error::io(
+                "read manifest log metadata",
+                &log_path,
+                DurabilityOutcome::NotApplicable,
+                error,
+            )
+        })?
+        .len();
+    let scanned = scan_manifest_frames(&file, &log_path, file_len, root_id, &checkpoint)?;
+    let repaired_tail = scanned.valid_len < file_len;
+    if repaired_tail {
+        truncate_tail(&mut file, &log_path, scanned.valid_len)?;
+    }
+
+    file.seek(SeekFrom::Start(scanned.valid_len))
+        .map_err(|error| {
+            Error::io(
+                "seek manifest log",
+                &log_path,
+                DurabilityOutcome::NotApplicable,
+                error,
+            )
+        })?;
+
+    Ok(ControlRecovery {
+        frames_scanned: scanned.frames_scanned,
+        repaired_tail,
+        checkpoint_next_segment_id,
+        checkpoint_stream_highwaters,
+        stream_highwaters: scanned.stream_highwaters,
+        live_segments: scanned.live_segments,
+        removed_segments: scanned.removed_segments,
+        releases: scanned.releases,
+        manifest: Manifest {
+            root: root.to_path_buf(),
+            path: log_path,
+            file,
+            checkpoint_len,
+            log_len: scanned.valid_len,
+            last_seq: scanned.last_seq,
+        },
+    })
+}
+
+pub(super) fn recover_readonly(
+    root: &Path,
+    root_id: RootId,
+    segments_nonempty: bool,
+) -> Result<ReadonlyControlRecovery> {
+    let checkpoint_path = root.join(CHECKPOINT_FILE);
+    let log_path = root.join(MANIFEST_LOG_FILE);
+    if !checkpoint_path.exists() || !log_path.exists() {
+        if segments_nonempty {
+            return Err(Error::corruption(
+                root,
+                0,
+                "manifest artifacts are missing while segment state exists",
+            ));
+        }
+        let mut raw_checkpoint_len = 0_u64;
+        if checkpoint_path.exists() {
+            let bytes = read_complete_file(&checkpoint_path)?;
+            raw_checkpoint_len = u64::try_from(bytes.len()).map_err(|_| {
+                Error::corruption(&checkpoint_path, 0, "checkpoint length does not fit u64")
+            })?;
+            let state = Checkpoint::decode(&bytes)
+                .map_err(|error| Error::corruption(&checkpoint_path, 0, error.to_string()))?;
+            if state.root_id != root_id
+                || state.last_applied_seq != 0
+                || state.next_segment_id != 0
+                || !state.stream_highwaters.is_empty()
+                || !state.segments.is_empty()
+            {
+                return Err(Error::corruption(
+                    &checkpoint_path,
+                    0,
+                    "missing manifest peer is not a partial empty-root initialization",
+                ));
+            }
+        }
+        let mut raw_log_len = 0_u64;
+        if log_path.exists() {
+            let bytes = read_complete_file(&log_path)?;
+            raw_log_len = u64::try_from(bytes.len()).map_err(|_| {
+                Error::corruption(&log_path, 0, "manifest log length does not fit u64")
+            })?;
+            let header = ManifestLogHeader::decode(&bytes)
+                .map_err(|error| Error::corruption(&log_path, 0, error.to_string()))?;
+            if header.root_id != root_id || header.base_seq != 1 {
+                return Err(Error::corruption(
+                    &log_path,
+                    0,
+                    "missing checkpoint peer is not a partial empty-root initialization",
+                ));
+            }
+        }
+        let initial_checkpoint = Checkpoint {
+            root_id,
+            last_applied_seq: 0,
+            next_segment_id: 0,
+            stream_highwaters: BTreeMap::new(),
+            segments: BTreeMap::new(),
+        };
+        let effective_checkpoint_len = u64::try_from(
+            initial_checkpoint
+                .encode()
+                .map_err(|error| Error::corruption(&checkpoint_path, 0, error.to_string()))?
+                .len(),
+        )
+        .map_err(|_| {
+            Error::corruption(&checkpoint_path, 0, "checkpoint length does not fit u64")
+        })?;
+        return Ok(ReadonlyControlRecovery {
+            frames_scanned: 0,
+            repaired_tail_bytes: 0,
+            effective_checkpoint_len,
+            effective_log_len: MANIFEST_LOG_HEADER_LEN,
+            raw_checkpoint_len,
+            raw_log_len,
+            incomplete_empty_root_control: true,
+            checkpoint_next_segment_id: 0,
+            checkpoint_stream_highwaters: BTreeMap::new(),
+            stream_highwaters: BTreeMap::new(),
+            live_segments: BTreeMap::new(),
+            removed_segments: BTreeMap::new(),
+            releases: Vec::new(),
+        });
+    }
+
+    let checkpoint_bytes = read_complete_file(&checkpoint_path)?;
+    let checkpoint_len = u64::try_from(checkpoint_bytes.len()).map_err(|_| {
+        Error::corruption(&checkpoint_path, 0, "checkpoint length does not fit u64")
+    })?;
+    let checkpoint = Checkpoint::decode(&checkpoint_bytes)
+        .map_err(|error| Error::corruption(&checkpoint_path, 0, error.to_string()))?;
+    if checkpoint.root_id != root_id {
+        return Err(Error::corruption(
+            &checkpoint_path,
+            8,
+            "checkpoint root ID does not match ROOT",
+        ));
+    }
+    let checkpoint_stream_highwaters = checkpoint.stream_highwaters.clone();
+    let checkpoint_next_segment_id = checkpoint.next_segment_id;
+
+    let file = File::open(&log_path).map_err(|error| {
+        Error::io(
+            "open manifest log",
+            &log_path,
+            DurabilityOutcome::NotApplicable,
+            error,
+        )
+    })?;
+    let file_len = file
+        .metadata()
+        .map_err(|error| {
+            Error::io(
+                "read manifest log metadata",
+                &log_path,
+                DurabilityOutcome::NotApplicable,
+                error,
+            )
+        })?
+        .len();
+    let scanned = scan_manifest_frames(&file, &log_path, file_len, root_id, &checkpoint)?;
+    Ok(ReadonlyControlRecovery {
+        frames_scanned: scanned.frames_scanned,
+        repaired_tail_bytes: file_len.saturating_sub(scanned.valid_len),
+        effective_checkpoint_len: checkpoint_len,
+        effective_log_len: scanned.valid_len,
+        raw_checkpoint_len: checkpoint_len,
+        raw_log_len: file_len,
+        incomplete_empty_root_control: false,
+        checkpoint_next_segment_id,
+        checkpoint_stream_highwaters,
+        stream_highwaters: scanned.stream_highwaters,
+        live_segments: scanned.live_segments,
+        removed_segments: scanned.removed_segments,
+        releases: scanned.releases,
+    })
+}
+
+fn scan_manifest_frames(
+    file: &File,
+    log_path: &Path,
+    file_len: u64,
+    root_id: RootId,
+    checkpoint: &Checkpoint,
+) -> Result<ScannedManifestLog> {
+    if file_len < MANIFEST_LOG_HEADER_LEN {
+        return Err(Error::corruption(
+            log_path,
+            0,
+            "manifest log is shorter than its authoritative header",
+        ));
+    }
+
+    let mut header_bytes = [0_u8; MANIFEST_LOG_HEADER_LEN as usize];
+    read_exact_at(file, log_path, &mut header_bytes, 0)?;
+    let header = ManifestLogHeader::decode(&header_bytes)
+        .map_err(|error| Error::corruption(log_path, 0, error.to_string()))?;
+    if header.root_id != root_id {
+        return Err(Error::corruption(
+            log_path,
+            8,
+            "manifest log root ID does not match ROOT",
+        ));
+    }
+    if header.base_seq == 0 {
+        return Err(Error::corruption(
+            log_path,
+            24,
+            "manifest log base sequence must be nonzero",
+        ));
+    }
+    if checkpoint.last_applied_seq < u64::MAX && header.base_seq > checkpoint.last_applied_seq + 1 {
+        return Err(Error::corruption(
+            log_path,
+            24,
+            "manifest log base creates a sequence gap after checkpoint",
+        ));
+    }
 
     let mut live_segments = checkpoint
         .segments
@@ -107,90 +374,29 @@ pub(super) fn recover(root: &Path, root_id: RootId) -> Result<ControlRecovery> {
             )
         })
         .collect::<BTreeMap<_, _>>();
-    let checkpoint_stream_highwaters = checkpoint.stream_highwaters.clone();
-    let mut stream_highwaters = checkpoint.stream_highwaters;
+    let mut stream_highwaters = checkpoint.stream_highwaters.clone();
     let mut removed_segments = BTreeMap::new();
     let mut releases = Vec::new();
-
-    let log_path = root.join(MANIFEST_LOG_FILE);
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&log_path)
-        .map_err(|error| {
-            Error::io(
-                "open manifest log",
-                &log_path,
-                DurabilityOutcome::NotApplicable,
-                error,
-            )
-        })?;
-    let mut file_len = file
-        .metadata()
-        .map_err(|error| {
-            Error::io(
-                "read manifest log metadata",
-                &log_path,
-                DurabilityOutcome::NotApplicable,
-                error,
-            )
-        })?
-        .len();
-    if file_len < MANIFEST_LOG_HEADER_LEN {
-        return Err(Error::corruption(
-            &log_path,
-            0,
-            "manifest log is shorter than its authoritative header",
-        ));
-    }
-
-    let mut header_bytes = [0_u8; MANIFEST_LOG_HEADER_LEN as usize];
-    read_exact_at(&file, &log_path, &mut header_bytes, 0)?;
-    let header = ManifestLogHeader::decode(&header_bytes)
-        .map_err(|error| Error::corruption(&log_path, 0, error.to_string()))?;
-    if header.root_id != root_id {
-        return Err(Error::corruption(
-            &log_path,
-            8,
-            "manifest log root ID does not match ROOT",
-        ));
-    }
-    if header.base_seq == 0 {
-        return Err(Error::corruption(
-            &log_path,
-            24,
-            "manifest log base sequence must be nonzero",
-        ));
-    }
-    if checkpoint.last_applied_seq < u64::MAX && header.base_seq > checkpoint.last_applied_seq + 1 {
-        return Err(Error::corruption(
-            &log_path,
-            24,
-            "manifest log base creates a sequence gap after checkpoint",
-        ));
-    }
 
     let mut physical_seq = header.base_seq;
     let mut last_seq = checkpoint.last_applied_seq;
     let mut frames_scanned = 0_u64;
-    let mut repaired_tail = false;
     let mut offset = MANIFEST_LOG_HEADER_LEN;
+    let mut valid_len = file_len;
     while offset < file_len {
         let remaining = file_len - offset;
         if remaining < MANIFEST_FRAME_HEADER_LEN {
-            truncate_tail(&mut file, &log_path, offset)?;
-            file_len = offset;
-            repaired_tail = true;
+            valid_len = offset;
             break;
         }
 
         let mut frame_header_bytes = [0_u8; MANIFEST_FRAME_HEADER_LEN as usize];
-        read_exact_at(&file, &log_path, &mut frame_header_bytes, offset)?;
+        read_exact_at(file, log_path, &mut frame_header_bytes, offset)?;
         let frame_header = ManifestFrameHeader::decode(&frame_header_bytes)
-            .map_err(|error| Error::corruption(&log_path, offset, error.to_string()))?;
+            .map_err(|error| Error::corruption(log_path, offset, error.to_string()))?;
         if frame_header.manifest_seq != physical_seq {
             return Err(Error::corruption(
-                &log_path,
+                log_path,
                 offset + 8,
                 format!(
                     "manifest sequence {}, expected {physical_seq}",
@@ -200,21 +406,17 @@ pub(super) fn recover(root: &Path, root_id: RootId) -> Result<ControlRecovery> {
         }
         let frame_len = MANIFEST_FRAME_HEADER_LEN
             .checked_add(frame_header.body_len)
-            .ok_or_else(|| {
-                Error::corruption(&log_path, offset, "manifest frame length overflow")
-            })?;
+            .ok_or_else(|| Error::corruption(log_path, offset, "manifest frame length overflow"))?;
         let frame_end = offset
             .checked_add(frame_len)
-            .ok_or_else(|| Error::corruption(&log_path, offset, "manifest frame end overflow"))?;
+            .ok_or_else(|| Error::corruption(log_path, offset, "manifest frame end overflow"))?;
         if frame_end > file_len {
-            truncate_tail(&mut file, &log_path, offset)?;
-            file_len = offset;
-            repaired_tail = true;
+            valid_len = offset;
             break;
         }
         let body_len = usize::try_from(frame_header.body_len).map_err(|_| {
             Error::corruption(
-                &log_path,
+                log_path,
                 offset + 24,
                 "manifest body length does not fit usize",
             )
@@ -226,22 +428,22 @@ pub(super) fn recover(root: &Path, root_id: RootId) -> Result<ControlRecovery> {
             })?;
         body.resize(body_len, 0);
         read_exact_at(
-            &file,
-            &log_path,
+            file,
+            log_path,
             &mut body,
             offset + MANIFEST_FRAME_HEADER_LEN,
         )?;
         let frame = ManifestFrame::decode(frame_header, &body)
-            .map_err(|error| Error::corruption(&log_path, offset, error.to_string()))?;
+            .map_err(|error| Error::corruption(log_path, offset, error.to_string()))?;
         frames_scanned = frames_scanned.saturating_add(1);
 
         if frame.manifest_seq > checkpoint.last_applied_seq {
-            let expected = last_seq.checked_add(1).ok_or_else(|| {
-                Error::corruption(&log_path, offset, "manifest sequence overflow")
-            })?;
+            let expected = last_seq
+                .checked_add(1)
+                .ok_or_else(|| Error::corruption(log_path, offset, "manifest sequence overflow"))?;
             if frame.manifest_seq != expected {
                 return Err(Error::corruption(
-                    &log_path,
+                    log_path,
                     offset + 8,
                     format!(
                         "manifest suffix sequence {}, expected {expected}",
@@ -250,7 +452,7 @@ pub(super) fn recover(root: &Path, root_id: RootId) -> Result<ControlRecovery> {
                 ));
             }
             apply_frame(
-                &log_path,
+                log_path,
                 offset,
                 frame.body,
                 &mut live_segments,
@@ -264,37 +466,19 @@ pub(super) fn recover(root: &Path, root_id: RootId) -> Result<ControlRecovery> {
         offset = frame_end;
         if offset < file_len {
             physical_seq = physical_seq.checked_add(1).ok_or_else(|| {
-                Error::corruption(&log_path, offset, "manifest physical sequence overflow")
+                Error::corruption(log_path, offset, "manifest physical sequence overflow")
             })?;
         }
     }
 
-    file.seek(SeekFrom::Start(file_len)).map_err(|error| {
-        Error::io(
-            "seek manifest log",
-            &log_path,
-            DurabilityOutcome::NotApplicable,
-            error,
-        )
-    })?;
-
-    Ok(ControlRecovery {
+    Ok(ScannedManifestLog {
         frames_scanned,
-        repaired_tail,
-        checkpoint_next_segment_id: checkpoint.next_segment_id,
-        checkpoint_stream_highwaters,
-        stream_highwaters,
+        valid_len,
+        last_seq,
         live_segments,
         removed_segments,
         releases,
-        manifest: Manifest {
-            root: root.to_path_buf(),
-            path: log_path,
-            file,
-            checkpoint_len,
-            log_len: file_len,
-            last_seq,
-        },
+        stream_highwaters,
     })
 }
 

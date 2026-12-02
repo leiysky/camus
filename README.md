@@ -222,6 +222,25 @@ stable low-cardinality error kinds. It deliberately does not choose a metrics,
 logging, tracing, or exporter framework. Detailed per-operation and
 per-storage-job timing is opt-in to keep the default fast path lean.
 
+### Offline operations and `camusctl`
+
+For offline diagnostics, snapshot verification, crash repair, and poison-pill
+recovery without starting a [`Log`](https://docs.rs/camus) reactor, Camus
+provides both the `camus::ops` module (for embedding subcommands inside host
+binaries) and the standalone `camusctl` CLI:
+
+```sh
+camusctl inspect <root> [--json]
+camusctl verify  <root> [--full | --pending-only | --metadata-only] [--json]
+camusctl repair  <root> [--no-reclaim] [--no-compact | --force-compact] [--json]
+camusctl dump    <root> --stream <id> [--after <record-id-hex>] [--limit <n>] [--include-bytes] [--json]
+camusctl purge   <root> --stream <id> (--records <n> | --bytes <n> | --all) [--json]
+```
+
+`inspect`, `verify`, and `dump` open artifacts strictly read-only (`O_RDONLY`
+with a non-blocking shared lock when `camus.lock` exists) so they can safely
+examine read-only snapshots and forensic copies without modifying disk state.
+
 ## Fit and non-goals
 
 Camus fits a single-process local spool, embedded outbox, upload staging area,
