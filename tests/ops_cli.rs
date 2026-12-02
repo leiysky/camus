@@ -525,6 +525,188 @@ async fn bounded_purge_preflights_partial_release_and_allows_reclaiming_purge() 
     reopened.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn bounded_purge_reclaims_first_segment_without_inflating_active_checkpoint() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+
+    // Put 1 one-byte record for stream 1 in segment 0, then roll over and put 1 one-byte record
+    // each for streams 2..=31 in active segment 1 (so segment 1 is not yet in MANIFEST.chk).
+    {
+        let setup_cfg = Config::new(root, Capacity::Unbounded)
+            .with_max_epoch_bytes(256)
+            .with_segment_bytes(352)
+            .with_max_release_records(1)
+            .with_max_commit_bytes(256);
+        let log = Log::open(setup_cfg).await.unwrap();
+        log.stream(StreamId::new(1))
+            .append(Record::new(Bytes::from_static(b"x")))
+            .await
+            .unwrap();
+        // Force rollover into segment 1 by reopened lower segment_bytes? No, segment 0 has
+        // 48 + 129 = 177 B; appending streams 2..=31 into segment 1: let's reopen with a large
+        // segment_bytes after forcing rollover with a second stream!
+        log.shutdown().await.unwrap();
+    }
+    // Roll segment 0 by reopening with tight segment_bytes=300 (177 + 129 + 48 > 300), appending
+    // stream 2 into segment 1, then reopening with segment_bytes=8192 for streams 3..=31 so all
+    // streams 2..=31 share active segment 1!
+    {
+        let roll_cfg = Config::new(root, Capacity::Unbounded)
+            .with_max_epoch_bytes(200)
+            .with_segment_bytes(300)
+            .with_max_release_records(1)
+            .with_max_commit_bytes(200);
+        let log = Log::open(roll_cfg).await.unwrap();
+        log.stream(StreamId::new(2))
+            .append(Record::new(Bytes::from_static(b"y")))
+            .await
+            .unwrap();
+        assert_eq!(log.stats().storage.live_segments, 2);
+        log.shutdown().await.unwrap();
+    }
+    let exact_reopen_bytes = {
+        let fill_cfg = Config::new(root, Capacity::Unbounded)
+            .with_max_epoch_bytes(4096)
+            .with_segment_bytes(16 * 1024)
+            .with_max_release_records(1)
+            .with_max_commit_bytes(4096);
+        let log = Log::open(fill_cfg).await.unwrap();
+        for s in 3_u64..=31 {
+            log.stream(StreamId::new(s))
+                .append(Record::new(Bytes::from_static(b"z")))
+                .await
+                .unwrap();
+        }
+        assert_eq!(log.stats().storage.live_segments, 2);
+        let st = log.stats().storage;
+        let total = st.actual_file_bytes + st.maintenance_headroom_bytes;
+        log.shutdown().await.unwrap();
+        total
+    };
+
+    let bounded_cfg = |total_bytes: u64| {
+        Config::new(
+            root,
+            Capacity::Bounded {
+                total_bytes,
+                when_full: camus::FullPolicy::RejectNew,
+            },
+        )
+        .with_max_epoch_bytes(4096)
+        .with_segment_bytes(16 * 1024)
+        .with_max_release_records(1)
+        .with_max_commit_bytes(4096)
+    };
+
+    // Verify exact bounded reopen before purge.
+    {
+        let reopened = Log::open(bounded_cfg(exact_reopen_bytes)).await.unwrap();
+        assert_eq!(reopened.stats().storage.pending_records, 31);
+        reopened.shutdown().await.unwrap();
+    }
+
+    // Purging stream 1 reclaims segment 0 without prematurely checkpointing active segment 1,
+    // succeeding cleanly and reopening within `exact_reopen_bytes`!
+    let report = ops::purge_stream_with_config(
+        bounded_cfg(exact_reopen_bytes),
+        StreamId::new(1),
+        PurgeTarget::All,
+    )
+    .unwrap();
+    assert_eq!(report.purged.records, 1);
+    assert_eq!(report.reclaimed.segments, 1);
+
+    let reopened = Log::open(bounded_cfg(exact_reopen_bytes)).await.unwrap();
+    assert_eq!(reopened.stats().storage.pending_records, 30);
+    assert_eq!(reopened.stream(StreamId::new(1)).stats().pending_records, 0);
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bounded_repair_force_compact_preflights_before_rewriting_checkpoint() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let stream_id = StreamId::new(1);
+
+    // Append two 1-byte records and release one under unbounded so MANIFEST.chk stays 80 B and
+    // MANIFEST.log holds one 88-byte Release frame (`466 actual + 544 reserve = 1,010` B).
+    let second_id = {
+        let setup_cfg = Config::new(root, Capacity::Unbounded)
+            .with_max_epoch_bytes(256)
+            .with_segment_bytes(512)
+            .with_max_release_records(1)
+            .with_max_commit_bytes(256);
+        let log = Log::open(setup_cfg).await.unwrap();
+        let stream = log.stream(stream_id);
+        let ids = stream
+            .append_batch(vec![
+                Record::new(Bytes::from_static(b"a")),
+                Record::new(Bytes::from_static(b"b")),
+            ])
+            .await
+            .unwrap();
+        stream.release(vec![ids[0]]).await.unwrap();
+        log.shutdown().await.unwrap();
+        ids[1]
+    };
+
+    let cfg_1010 = || {
+        Config::new(
+            root,
+            Capacity::Bounded {
+                total_bytes: 1_010,
+                when_full: camus::FullPolicy::RejectNew,
+            },
+        )
+        .with_max_epoch_bytes(256)
+        .with_segment_bytes(512)
+        .with_max_release_records(1)
+        .with_max_commit_bytes(256)
+    };
+
+    {
+        let reopened = Log::open(cfg_1010()).await.unwrap();
+        let st = reopened.stats().storage;
+        assert_eq!(st.actual_file_bytes + st.maintenance_headroom_bytes, 1_010);
+        reopened.shutdown().await.unwrap();
+    }
+
+    let chk_before = fs::read(root.join("MANIFEST.chk")).unwrap();
+    let log_before = fs::read(root.join("MANIFEST.log")).unwrap();
+
+    // Forced compaction would rewrite MANIFEST.chk from 80 B to 176 B (`1,018 > 1,010` B).
+    // `repair_with_config` must reject at preflight without modifying MANIFEST.chk or MANIFEST.log!
+    let err = ops::repair_with_config(
+        cfg_1010(),
+        RepairOptions::new().with_compact_manifest(CompactMode::Force),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::ExceedsCapacity {
+            needed_bytes: 1_018,
+            total_bytes: 1_010
+        }
+    ));
+    assert_eq!(fs::read(root.join("MANIFEST.chk")).unwrap(), chk_before);
+    assert_eq!(fs::read(root.join("MANIFEST.log")).unwrap(), log_before);
+
+    // ShrinkOnly repair succeeds without rewriting and preserves 1,010-byte reopen!
+    let shrink_report = ops::repair_with_config(cfg_1010(), RepairOptions::default()).unwrap();
+    assert!(!shrink_report.manifest_compacted);
+
+    let reopened = Log::open(cfg_1010()).await.unwrap();
+    let snapshot = reopened
+        .stream(stream_id)
+        .read(ReadLimits::new(4, 64))
+        .await
+        .unwrap();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].id, second_id);
+    reopened.shutdown().await.unwrap();
+}
+
 const SIGKILL_ROOT_ENV: &str = "CAMUS_SIGKILL_PIPELINE_ROOT";
 
 #[tokio::test]

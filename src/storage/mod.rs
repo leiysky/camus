@@ -318,11 +318,12 @@ pub(crate) struct Storage {
     recovery: RecoveryStats,
     state_changed: bool,
     defer_stats_publication: bool,
+    defer_capacity_compaction: bool,
 }
 
 impl Storage {
     pub(crate) fn open(config: Config) -> Result<Self> {
-        Self::open_inner(config, true, true)
+        Self::open_inner(config, true, true, false)
     }
 
     pub(crate) fn open_existing_for_ops_with_config(
@@ -353,10 +354,15 @@ impl Storage {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "ROOT file does not exist"),
             ));
         }
-        Self::open_inner(config, false, validate_on_open)
+        Self::open_inner(config, false, validate_on_open, true)
     }
 
-    fn open_inner(config: Config, allow_create: bool, validate_on_open: bool) -> Result<Self> {
+    fn open_inner(
+        config: Config,
+        allow_create: bool,
+        validate_on_open: bool,
+        defer_capacity_compaction: bool,
+    ) -> Result<Self> {
         let started = Instant::now();
         config.validate()?;
         if allow_create {
@@ -381,6 +387,7 @@ impl Storage {
             control,
             initialized_temporaries.saturating_add(root_temporaries),
         )?;
+        storage.defer_capacity_compaction = defer_capacity_compaction;
         storage.actual_file_bytes = storage.calculate_actual_file_bytes_from_disk()?;
         storage.recovery.elapsed = started.elapsed();
         if validate_on_open {
@@ -393,6 +400,18 @@ impl Storage {
 
     pub(crate) fn ensure_within_configured_capacity(&self) -> Result<()> {
         self.validate_capacity()
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn current_bounded_weight(&self) -> Result<Option<u64>> {
+        match self.config.capacity {
+            Capacity::Unbounded => Ok(None),
+            Capacity::Bounded { .. } => self
+                .actual_file_bytes
+                .checked_add(self.maintenance_headroom_bytes()?)
+                .ok_or_else(|| Error::invalid_config("capacity accounting overflow"))
+                .map(Some),
+        }
     }
 
     pub(crate) const fn recovery(&self) -> RecoveryStats {
@@ -685,6 +704,7 @@ impl Storage {
             recovery,
             state_changed: false,
             defer_stats_publication: false,
+            defer_capacity_compaction: false,
         };
         storage.rebuild_indexes(
             scanned_records,
@@ -1211,19 +1231,27 @@ impl Storage {
         Ok(total_report)
     }
 
-    pub(crate) fn preflight_purge_capacity(
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn preflight_ops_maintenance(
         &self,
-        stream_id: StreamId,
-        max_records: Option<u64>,
-        min_encoded_bytes: Option<u64>,
-    ) -> Result<()> {
+        purge: Option<(StreamId, Option<u64>, Option<u64>)>,
+        run_reclaim: bool,
+        compact_mode: crate::ops::CompactMode,
+    ) -> Result<Option<u64>> {
         let Capacity::Bounded { total_bytes, .. } = self.config.capacity else {
-            return Ok(());
+            return Ok(None);
         };
 
-        let mut release_batches = Vec::<Vec<u64>>::new();
-        let mut selected_pointers = Vec::<RecordPointer>::new();
-        {
+        struct SimSegment {
+            file_len: u64,
+            epoch_count: u64,
+            footer: Option<crate::format::SegmentFooter>,
+            released: Vec<bool>,
+            stream_max_sequences: BTreeMap<StreamId, u64>,
+        }
+
+        let mut release_batches = Vec::<(Vec<u64>, Vec<RecordPointer>)>::new();
+        if let Some((stream_id, max_records, min_encoded_bytes)) = purge {
             let published = self
                 .published
                 .read()
@@ -1239,15 +1267,16 @@ impl Storage {
                                 .unwrap_or(usize::MAX)
                                 .min(batch_max);
                             let mut seqs = Vec::new();
+                            let mut ptrs = Vec::new();
                             for (&seq, &ptr) in iter.by_ref().take(take_n) {
                                 seqs.push(seq);
-                                selected_pointers.push(ptr);
+                                ptrs.push(ptr);
                             }
                             if seqs.is_empty() {
                                 break;
                             }
                             remaining -= seqs.len() as u64;
-                            release_batches.push(seqs);
+                            release_batches.push((seqs, ptrs));
                         }
                     }
                 } else if let Some(target_bytes) = min_encoded_bytes {
@@ -1257,6 +1286,7 @@ impl Storage {
                         while accumulated < target_bytes {
                             let remaining_bytes = target_bytes - accumulated;
                             let mut seqs = Vec::new();
+                            let mut ptrs = Vec::new();
                             let mut batch_bytes = 0_u64;
                             for (&seq, &ptr) in iter.by_ref().take(self.config.max_release_records)
                             {
@@ -1279,7 +1309,7 @@ impl Storage {
                                 batch_bytes =
                                     batch_bytes.saturating_add(rec.encoded_bytes(&seg.path)?);
                                 seqs.push(seq);
-                                selected_pointers.push(ptr);
+                                ptrs.push(ptr);
                                 if batch_bytes >= remaining_bytes {
                                     break;
                                 }
@@ -1288,36 +1318,211 @@ impl Storage {
                                 break;
                             }
                             accumulated = accumulated.saturating_add(batch_bytes);
-                            release_batches.push(seqs);
+                            release_batches.push((seqs, ptrs));
                         }
                     }
                 }
             }
         }
 
-        let mut sim_released = self
+        let mut sim_log_bytes = self.manifest.file_len();
+        let mut sim_chk_bytes = self
+            .manifest
+            .control_file_len()?
+            .checked_sub(sim_log_bytes)
+            .ok_or_else(|| Error::corruption(&self.config.root, 0, "control byte underflow"))?;
+        let mut sim_last_seq = self.manifest.last_seq;
+        let mut sim_active = self.active_segment;
+        let stream_highwaters = self
+            .streams
+            .iter()
+            .filter_map(|(id, state)| state.highwater.map(|hw| (*id, hw)))
+            .collect::<BTreeMap<_, _>>();
+        let mut sim_persisted_hw = self
+            .streams
+            .iter()
+            .filter_map(|(id, state)| state.persisted_highwater.map(|hw| (*id, hw)))
+            .collect::<BTreeMap<_, _>>();
+        let mut sim_segments = self
             .segments
             .iter()
-            .map(|(&seg_id, seg)| (seg_id, seg.released.clone()))
+            .map(|(&seg_id, seg)| {
+                (
+                    seg_id,
+                    SimSegment {
+                        file_len: seg.file_len,
+                        epoch_count: u64::try_from(seg.epochs.len()).unwrap_or(u64::MAX),
+                        footer: seg.footer,
+                        released: seg.released.clone(),
+                        stream_max_sequences: seg.stream_max_sequences.clone(),
+                    },
+                )
+            })
             .collect::<BTreeMap<_, _>>();
-        for ptr in selected_pointers {
-            if let Some(flags) = sim_released.get_mut(&ptr.segment_id) {
-                if let Some(slot) = flags.get_mut(ptr.ordinal) {
-                    *slot = true;
+
+        let encode_chk_len = |last_seq: u64, segments: &BTreeMap<u64, SimSegment>| -> Result<u64> {
+            let cp_segments = segments
+                .iter()
+                .map(|(&seg_id, seg)| {
+                    (
+                        seg_id,
+                        CheckpointSegment {
+                            lifecycle: seg
+                                .footer
+                                .map_or(SegmentLifecycle::Active, SegmentLifecycle::Sealed),
+                            record_count: u64::try_from(seg.released.len())
+                                .expect("segment record count fits u64"),
+                            releases: ReleaseEncoding::from_flags(&seg.released),
+                        },
+                    )
+                })
+                .collect();
+            let cp = checkpoint_from_state(
+                self.root_id,
+                last_seq,
+                self.next_segment_id,
+                stream_highwaters.clone(),
+                cp_segments,
+            );
+            let bytes = cp.encode().map_err(|error| {
+                Error::corruption(self.config.root.join(CHECKPOINT_FILE), 0, error.to_string())
+            })?;
+            u64::try_from(bytes.len())
+                .map_err(|_| Error::invalid_config("checkpoint length does not fit u64"))
+        };
+
+        // Step 1: Simulate release batches under `defer_capacity_compaction = true`.
+        for (seqs, ptrs) in &release_batches {
+            let ranges = coalesce_sequences(seqs);
+            let range_bytes = u64::try_from(ranges.len())
+                .map_err(|_| Error::invalid_config("range count does not fit u64"))?
+                .checked_mul(16)
+                .ok_or_else(|| Error::invalid_config("release frame projection overflow"))?;
+            let frame_bytes = MANIFEST_FRAME_HEADER_LEN
+                .checked_add(24)
+                .and_then(|bytes| bytes.checked_add(range_bytes))
+                .ok_or_else(|| Error::invalid_config("release frame projection overflow"))?;
+            sim_log_bytes = sim_log_bytes
+                .checked_add(frame_bytes)
+                .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
+            sim_last_seq = sim_last_seq.saturating_add(1);
+            for ptr in ptrs {
+                if let Some(seg) = sim_segments.get_mut(&ptr.segment_id) {
+                    if let Some(slot) = seg.released.get_mut(ptr.ordinal) {
+                        *slot = true;
+                    }
+                }
+            }
+            if sim_log_bytes >= MANIFEST_COMPACTION_TRIGGER_BYTES {
+                sim_chk_bytes = encode_chk_len(sim_last_seq, &sim_segments)?;
+                sim_log_bytes = MANIFEST_LOG_HEADER_LEN;
+                sim_persisted_hw = stream_highwaters.clone();
+            }
+        }
+
+        // Step 2: Simulate `Storage::reclaim(ReclaimKind::Explicit)` line-for-line.
+        if run_reclaim {
+            if let Some(active) = sim_active {
+                if sim_segments[&active].released.iter().all(|&r| r) {
+                    let seg = sim_segments
+                        .get_mut(&active)
+                        .expect("active segment exists");
+                    seg.file_len = seg
+                        .file_len
+                        .checked_add(SEGMENT_FOOTER_LEN)
+                        .ok_or_else(|| Error::invalid_config("segment byte projection overflow"))?;
+                    seg.footer = Some(crate::format::SegmentFooter {
+                        segment_id: active,
+                        segment_bytes: seg.file_len,
+                        epoch_count: seg.epoch_count,
+                        segment_digest: 0,
+                    });
+                    sim_active = None;
+                    sim_log_bytes = sim_log_bytes
+                        .checked_add(80)
+                        .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
+                    sim_last_seq = sim_last_seq.saturating_add(1);
+                    if sim_log_bytes >= MANIFEST_COMPACTION_TRIGGER_BYTES {
+                        sim_chk_bytes = encode_chk_len(sim_last_seq, &sim_segments)?;
+                        sim_log_bytes = MANIFEST_LOG_HEADER_LEN;
+                        sim_persisted_hw = stream_highwaters.clone();
+                    }
+                }
+            }
+
+            let eligible = sim_segments
+                .iter()
+                .filter(|(_, seg)| seg.footer.is_some() && seg.released.iter().all(|&r| r))
+                .map(|(&seg_id, _)| seg_id)
+                .collect::<Vec<_>>();
+            let batches = eligible.chunks(AUTOMATIC_RECLAIM_SEGMENTS_PER_JOB).len();
+            for (index, batch) in eligible
+                .chunks(AUTOMATIC_RECLAIM_SEGMENTS_PER_JOB)
+                .enumerate()
+            {
+                for &seg_id in batch {
+                    let seg = &sim_segments[&seg_id];
+                    let mut advancing = 0_u64;
+                    for (&s_id, &seq) in &seg.stream_max_sequences {
+                        if sim_persisted_hw.get(&s_id).is_none_or(|&cur| seq > cur) {
+                            sim_persisted_hw.insert(s_id, seq);
+                            advancing += 1;
+                        }
+                    }
+                    let frame_bytes = 64_u64
+                        .checked_add(advancing.checked_mul(16).ok_or_else(|| {
+                            Error::invalid_config("removal frame projection overflow")
+                        })?)
+                        .ok_or_else(|| {
+                            Error::invalid_config("removal frame projection overflow")
+                        })?;
+                    sim_log_bytes = sim_log_bytes
+                        .checked_add(frame_bytes)
+                        .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
+                    sim_last_seq = sim_last_seq.saturating_add(1);
+                }
+                for seg_id in batch {
+                    sim_segments.remove(seg_id);
+                }
+                if index + 1 < batches && sim_log_bytes >= MANIFEST_COMPACTION_TRIGGER_BYTES {
+                    sim_chk_bytes = encode_chk_len(sim_last_seq, &sim_segments)?;
+                    sim_log_bytes = MANIFEST_LOG_HEADER_LEN;
+                    sim_persisted_hw = stream_highwaters.clone();
+                }
+            }
+            if (!eligible.is_empty() && sim_segments.is_empty())
+                || sim_log_bytes >= MANIFEST_COMPACTION_TRIGGER_BYTES
+            {
+                sim_chk_bytes = encode_chk_len(sim_last_seq, &sim_segments)?;
+                sim_log_bytes = MANIFEST_LOG_HEADER_LEN;
+            }
+        }
+
+        // Step 3: Simulate final ops compaction (`None`, `ShrinkOnly`, or `Force`).
+        if sim_log_bytes > MANIFEST_LOG_HEADER_LEN {
+            match compact_mode {
+                crate::ops::CompactMode::None => {}
+                crate::ops::CompactMode::ShrinkOnly => {
+                    let current_ctrl = sim_chk_bytes
+                        .checked_add(sim_log_bytes)
+                        .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
+                    let exact_chk = encode_chk_len(sim_last_seq, &sim_segments)?;
+                    let compacted_ctrl = exact_chk
+                        .checked_add(MANIFEST_LOG_HEADER_LEN)
+                        .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
+                    if compacted_ctrl <= current_ctrl {
+                        sim_chk_bytes = exact_chk;
+                        sim_log_bytes = MANIFEST_LOG_HEADER_LEN;
+                    }
+                }
+                crate::ops::CompactMode::Force => {
+                    sim_chk_bytes = encode_chk_len(sim_last_seq, &sim_segments)?;
+                    sim_log_bytes = MANIFEST_LOG_HEADER_LEN;
                 }
             }
         }
 
-        let mut surviving_ids = BTreeSet::new();
-        let mut reclaimed_ids = Vec::new();
-        for (&seg_id, flags) in &sim_released {
-            if flags.iter().any(|&released| !released) {
-                surviving_ids.insert(seg_id);
-            } else {
-                reclaimed_ids.push(seg_id);
-            }
-        }
-
+        // Step 4: Compute exact final `actual_file_bytes + maintenance_headroom_bytes`.
         let stream_count = u64::try_from(self.streams.len())
             .map_err(|_| Error::invalid_config("stream count does not fit u64"))?;
         let mut checkpoint_reserve = CHECKPOINT_HEADER_LEN
@@ -1326,11 +1531,9 @@ impl Storage {
             .ok_or_else(|| Error::invalid_config("checkpoint reserve overflow"))?;
         let mut largest_segment_streams = 0_u64;
         let mut surviving_segment_bytes = 0_u64;
-        let mut checkpoint_segments = BTreeMap::new();
 
-        for &seg_id in &surviving_ids {
-            let segment = &self.segments[&seg_id];
-            let records = u64::try_from(segment.record_count())
+        for seg in sim_segments.values() {
+            let records = u64::try_from(seg.released.len())
                 .map_err(|_| Error::invalid_config("record count does not fit u64"))?;
             let bitmap_bytes = records
                 .div_ceil(64)
@@ -1341,32 +1544,19 @@ impl Storage {
                 .and_then(|bytes| bytes.checked_add(bitmap_bytes))
                 .ok_or_else(|| Error::invalid_config("checkpoint reserve overflow"))?;
             largest_segment_streams = largest_segment_streams.max(
-                u64::try_from(segment.unique_stream_count())
+                u64::try_from(seg.stream_max_sequences.len())
                     .map_err(|_| Error::invalid_config("segment stream count does not fit u64"))?,
             );
             surviving_segment_bytes = surviving_segment_bytes
-                .checked_add(segment.file_len)
+                .checked_add(seg.file_len)
                 .ok_or_else(|| Error::invalid_config("segment byte projection overflow"))?;
-            checkpoint_segments.insert(
-                seg_id,
-                CheckpointSegment {
-                    lifecycle: segment
-                        .footer
-                        .map_or(SegmentLifecycle::Active, SegmentLifecycle::Sealed),
-                    record_count: records,
-                    releases: ReleaseEncoding::from_flags(&sim_released[&seg_id]),
-                },
-            );
         }
 
-        let surviving_active = self
-            .active_segment
-            .filter(|seg_id| surviving_ids.contains(seg_id));
         let manifest_reserve = self.largest_manifest_group(largest_segment_streams)?;
         let projected_headroom = checkpoint_reserve
             .checked_add(manifest_reserve)
             .and_then(|bytes| {
-                bytes.checked_add(if surviving_active.is_some() {
+                bytes.checked_add(if sim_active.is_some() {
                     SEGMENT_FOOTER_LEN
                 } else {
                     0
@@ -1374,80 +1564,9 @@ impl Storage {
             })
             .ok_or_else(|| Error::invalid_config("maintenance headroom overflow"))?;
 
-        let stream_highwaters = self
-            .streams
-            .iter()
-            .filter_map(|(id, state)| state.highwater.map(|hw| (*id, hw)))
-            .collect();
-        let compacted_checkpoint = checkpoint_from_state(
-            self.root_id,
-            self.manifest.last_seq,
-            self.next_segment_id,
-            stream_highwaters,
-            checkpoint_segments,
-        );
-        let compacted_chk_bytes = u64::try_from(
-            compacted_checkpoint
-                .encode()
-                .map_err(|error| {
-                    Error::corruption(self.config.root.join(CHECKPOINT_FILE), 0, error.to_string())
-                })?
-                .len(),
-        )
-        .map_err(|_| Error::invalid_config("checkpoint length does not fit u64"))?;
-        let compacted_control_bytes = compacted_chk_bytes
-            .checked_add(MANIFEST_LOG_HEADER_LEN)
+        let final_control_bytes = sim_chk_bytes
+            .checked_add(sim_log_bytes)
             .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
-
-        let final_control_bytes = if surviving_ids.is_empty() && !reclaimed_ids.is_empty() {
-            compacted_control_bytes
-        } else {
-            let mut uncompacted = self.manifest.control_file_len()?;
-            for seqs in &release_batches {
-                let ranges = coalesce_sequences(seqs);
-                let range_bytes = u64::try_from(ranges.len())
-                    .map_err(|_| Error::invalid_config("range count does not fit u64"))?
-                    .checked_mul(16)
-                    .ok_or_else(|| Error::invalid_config("release frame projection overflow"))?;
-                let frame_bytes = MANIFEST_FRAME_HEADER_LEN
-                    .checked_add(24)
-                    .and_then(|bytes| bytes.checked_add(range_bytes))
-                    .ok_or_else(|| Error::invalid_config("release frame projection overflow"))?;
-                uncompacted = uncompacted
-                    .checked_add(frame_bytes)
-                    .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
-            }
-            if let Some(active) = self.active_segment {
-                if !surviving_ids.contains(&active) {
-                    uncompacted = uncompacted
-                        .checked_add(80)
-                        .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
-                }
-            }
-            let mut persisted_hw = self
-                .streams
-                .iter()
-                .filter_map(|(id, state)| state.persisted_highwater.map(|hw| (*id, hw)))
-                .collect::<BTreeMap<_, _>>();
-            for seg_id in &reclaimed_ids {
-                let removal = self.removal_body(*seg_id, &persisted_hw);
-                for hw in &removal.highwaters {
-                    persisted_hw.insert(hw.stream_id, hw.sequence);
-                }
-                let hw_bytes = u64::try_from(removal.highwaters.len())
-                    .map_err(|_| Error::invalid_config("highwater count does not fit u64"))?
-                    .checked_mul(16)
-                    .ok_or_else(|| Error::invalid_config("removal frame projection overflow"))?;
-                let frame_bytes = 64_u64
-                    .checked_add(hw_bytes)
-                    .ok_or_else(|| Error::invalid_config("removal frame projection overflow"))?;
-                uncompacted = uncompacted
-                    .checked_add(frame_bytes)
-                    .ok_or_else(|| Error::invalid_config("control byte projection overflow"))?;
-            }
-            uncompacted.min(compacted_control_bytes)
-        };
-
         let projected_actual = ROOT_SUPERBLOCK_LEN
             .checked_add(final_control_bytes)
             .and_then(|bytes| bytes.checked_add(surviving_segment_bytes))
@@ -1461,7 +1580,7 @@ impl Storage {
                 total_bytes,
             });
         }
-        Ok(())
+        Ok(Some(needed_bytes))
     }
 
     pub(crate) fn evict_stream_oldest(
@@ -2093,11 +2212,16 @@ impl Storage {
 
     fn maybe_compact_manifest(&mut self) -> Result<bool> {
         let log_bytes = self.manifest.file_len();
+        let effective_capacity = if self.defer_capacity_compaction {
+            Capacity::Unbounded
+        } else {
+            self.config.capacity
+        };
         if !manifest_compaction_required(
             log_bytes,
             self.actual_file_bytes,
             self.maintenance_headroom_bytes()?,
-            self.config.capacity,
+            effective_capacity,
         ) {
             return Ok(false);
         }
