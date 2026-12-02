@@ -26,10 +26,12 @@ while the snapshot is assembled, so they may be slightly newer or older than
 one another under concurrency. The API promises a useful operational snapshot,
 not a global transaction across every counter.
 
-`Stream::stats` performs one in-memory lookup for a caller-selected stream.
-Camus never emits a `StreamId` as an automatic metric label. An application
-that deliberately exports per-stream metrics owns their cardinality and may
-enumerate `Log::known_streams` itself.
+`Stream::stats` performs one in-memory lookup for a caller-selected stream,
+returning currently pending records/payload bytes plus cumulative session
+`evicted_records` and `evicted_payload_bytes` from `FullPolicy::DropOldest` or
+`Stream::evict_oldest`. Camus never emits a `StreamId` as an automatic metric
+label. An application that deliberately exports per-stream metrics owns their
+cardinality and may enumerate `Log::known_streams` itself.
 
 All cumulative counters and duration sums saturate instead of wrapping.
 Exporters should tolerate saturation and process restarts.
@@ -41,10 +43,10 @@ Exporters should tolerate saturation and process restarts.
 | Group | Meaning |
 | --- | --- |
 | `storage` | Capacity, pending data, live/sealed/reclaimable segments, and exact charged bytes |
-| `pressure` | Command queue, active storage job, and queue/readiness/capacity waits |
-| `operations` | Caller-observed append, read, release, and explicit-reclaim outcomes |
+| `pressure` | Command queue, active storage jobs, and queue/readiness/capacity waits |
+| `operations` | Caller-observed append, read, release, evict, and explicit-reclaim outcomes |
 | `commits` | Successful append/release durability groups and their grouped units, records, and encoded bytes |
-| `maintenance` | Automatic/explicit passes, rollover reasons, reclaimed storage, and manifest compaction |
+| `maintenance` | Automatic/explicit passes, rollover reasons, reclaimed or evicted storage, and manifest compaction |
 | `recovery` | Scanned durable structures, permitted repairs or completed lifecycle work, and open duration |
 
 Current gauges such as `queue_depth`, `active_storage_jobs`, pending records,

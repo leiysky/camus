@@ -1,14 +1,18 @@
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const POINT_ENV: &str = "CAMUS_TEST_CRASH_POINT";
 pub(crate) const TARGET_ENV: &str = "CAMUS_TEST_CRASH_TARGET";
+pub(crate) const HIT_NUMBER_ENV: &str = "CAMUS_TEST_CRASH_HIT_NUMBER";
 pub(crate) const EXIT_CODE: i32 = 86;
 pub(crate) const MARKER: &str = "camus deterministic crash point reached";
 pub(crate) const FAULT_POINT_ENV: &str = "CAMUS_TEST_IO_FAULT_POINT";
 pub(crate) const FAULT_TARGET_ENV: &str = "CAMUS_TEST_IO_FAULT_TARGET";
 pub(crate) const FAULT_KIND_ENV: &str = "CAMUS_TEST_IO_FAULT_KIND";
 pub(crate) const FAULT_MARKER: &str = "camus deterministic I/O fault observed";
+
+static MATCHED_HITS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn hit(point: &str) {
     hit_path(point, None);
@@ -29,6 +33,15 @@ fn hit_path(point: &str, path: Option<&Path>) {
         if !matches {
             return;
         }
+    }
+    let target_hit = std::env::var(HIT_NUMBER_ENV)
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let observed = MATCHED_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if observed < target_hit {
+        return;
     }
 
     match path {

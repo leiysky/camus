@@ -87,9 +87,14 @@ A bounded root preserves space for forward maintenance progress. Monitor:
 
 `Block` is backpressure, not data loss: an append waits outside the reactor
 queue while release and reclamation remain eligible. `RejectNew` is useful
-when the caller owns retry or spill policy. Neither mode evicts existing
-pending data. Camus has no per-stream quota or fairness guarantee; use separate
-roots or application admission for tenant isolation.
+when the caller owns retry or spill policy. Neither `Block` nor `RejectNew`
+evicts existing pending data. `DropOldest` is an opt-in ring policy that evicts
+whole oldest physical segments without reading payloads when bounded capacity
+is full, recording exact counts in `maintenance.evicted_*` and per-stream
+`StreamStats::evicted_*`. Camus has no per-stream quota or fairness guarantee;
+use separate roots (for example, one `RejectNew`/`Block` root for critical data
+and one `DropOldest` root for loss-tolerant bulk telemetry) or application
+admission when workloads need hard isolation.
 
 Device-full and quota failures are ordinary uncertain I/O errors. Leave enough
 filesystem headroom beyond Camus's configured total for filesystem metadata,
@@ -173,6 +178,46 @@ only a manifest or selected segments.
 Restore into a new empty directory, validate permissions and capacity, open it
 with a compatible binary, and verify pending application work before switching
 traffic.
+
+## Offline tooling (`camus::ops` and `camusctl`)
+
+Camus ships an application-neutral operational module (`camus::ops`) and a
+zero-extra-dependency CLI binary (`camusctl`) for inspecting, scrubbing,
+repairing, and draining offline or snapshotted roots:
+
+- **Read-only diagnosis (`camusctl inspect <root> [--json]` / `ops::inspect`)**:
+  reports root and manifest sizes, per-segment states (`active`, `sealed`,
+  `reclaimable`), exact `pinning_streams` retaining each segment, per-stream
+  pending ranges and segment spans, and any non-destructive `pending_repairs`
+  observed on a crashed copy without modifying a single byte on disk.
+- **Checksum scrub (`camusctl verify <root>` / `ops::verify`)**: validates
+  control files, segment/epoch digests, and streams record metadata and payload
+  bodies in bounded chunks against their xxHash3-64 checksums (`--full` scrubs
+  all committed records including released regions; `--pending-only` checks
+  unreleased records; `--metadata-only` checks structure and descriptors).
+- **Offline recovery and compaction (`camusctl repair <root>` / `ops::repair`)**:
+  acquires the exclusive root lock, finishes documented crash repairs, reclaims
+  eligible segments, and compacts `MANIFEST.log` into `MANIFEST.chk` without
+  inflating tight bounded control budgets (`--force-compact` forces checkpoint
+  rewriting).
+- **Forensic dump and backlog purge (`camusctl dump` / `camusctl purge`,
+  `ops::dump_stream` / `ops::purge_stream` / `ops::purge_stream_with_config`)**:
+  exports verified pending records for inspection or durably drops oldest
+  pending records (`--records <n>`, `--bytes <n>`, or `--all`) without reading
+  payloads from disk, retiring wholly purged segments directly and scheduling
+  bounded manifest compactions across multi-batch purges. Bounded spools should
+  pass their capacity configuration via `ops::purge_stream_with_config` (or
+  `--capacity-bytes <n>` on `camusctl purge` / `camusctl repair`) so preflight
+  verifies peak coexisting file bytes and every intermediate crash/restart
+  boundary before executing the first planned purge or maintenance step (note
+  that opening a crashed root still completes format-v1 crash recovery first).
+  Because `--records <n>` and `--bytes <n>` count from the current pending head,
+  inspect progress via `camusctl inspect` before retrying an interrupted
+  relative purge.
+
+`camusctl` uses stable exit codes for automation: `0` on success, `1` on I/O or
+operational errors, `2` on invalid CLI arguments, `3` when an active writer
+holds `camus.lock` (`RootInUse`), and `4` when `Corruption` is detected.
 
 ## Upgrade policy
 

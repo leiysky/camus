@@ -108,8 +108,9 @@ where
     let (sender, receiver) = tokio::sync::oneshot::channel();
     runtime
         .spawn_blocking(Box::new(move || {
-            let _completion_guard = completion_guard;
+            let completion_guard = completion_guard;
             let result = job();
+            drop(completion_guard);
             let _ = sender.send(result);
         }))
         .map_err(|error| Error::Runtime {
